@@ -24,12 +24,20 @@ Diego Vicente (Naval Health Research Center, Uniformed Services University of th
 -	Python (3.9.6) Packages: torch (2.7.1), scikit-learn (1.7.0), numpy (2.2.5), pandas (2.3.0)
 -	Custom scripts: https://github.com/eitm-org/surgical-margins 
 
-### Source-only snapshot
-This repository contains source code and project documentation only. Datasets,
-results, generated reports and model files are not included. In particular,
+### Repository contents
+This repository contains source code, project documentation, and selected
+non-patient reference inputs. Patient-level datasets, results, generated
+reports, and model files are not included. In particular,
 `gencode.v36.annotation.gff3` is excluded because it exceeds GitHub's file
-size limit. Analysis scripts require the appropriate input data to be supplied
+size limit. Analysis scripts require additional input data to be supplied
 separately.
+
+The Hallmark and Reactome gene sets in `data/` are unmodified MSigDB v2024.1.Hs
+files. MSigDB copyright (c) 2004-2025 Broad Institute, Inc., Massachusetts
+Institute of Technology, and Regents of the University of California; licensed
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the
+[MSigDB license terms](https://www.gsea-msigdb.org/gsea/msigdb_license_terms.jsp)
+and [Reactome](https://reactome.org/).
 
 ### Processing Steps
 -	Load gene annotations from GENCODE v36 GTF file
