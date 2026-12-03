@@ -1,0 +1,466 @@
+---
+title: "Surgical Margins WGCNA"
+author: "Erika Li"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r}
+library(WGCNA)
+library(tidyverse)
+library(magrittr)
+```
+
+```{r gene_names, include=FALSE}
+# to read gene and transcript annotations from GENCODE v36
+gencode_map <- read.table(file = "/Users/eli/Downloads/gencode.v36.annotation.gtf.gene.probemap", header = TRUE) %>%
+  clean_names()
+```
+
+```{r brca_counts_input, include=FALSE}
+# to get read counts for BRCA 
+brca_count_df <- read.table(file = "/Users/eli/Downloads/TCGA-BRCA.star_counts.tsv", header = TRUE) %>%
+  clean_names()
+colnames(brca_count_df)[1] <- "gencode_id"
+brca_count_df_raw <- subset(brca_count_df, select=-c(gencode_id))
+# to remove normalization for counts 
+brca_count_df_raw <- data.frame(lapply(brca_count_df_raw, function(x) (round((2^x) -1))))
+# add GENCODE ID to the data frame
+brca_count_df_raw <- cbind(brca_count_df$gencode_id, brca_count_df_raw)
+```
+
+
+## T Stage
+```{r brca_sample_info, include=FALSE}
+# to get BRCA sample list 
+brca_annot <- read_csv("/Users/eli/Downloads/nationwidechildrens.org_clinical_patient_brca.csv") %>%
+  clean_names()
+# get list of samples in annotation file and remove them from analysis
+brca_clinical <- read_tsv("/Users/eli/Downloads/brca_annotations.txt")
+brca_annot <- subset(brca_annot, !(tolower(bcr_patient_uuid) %in% c(brca_clinical$entity_id)))
+brca_samples <- brca_annot[-c(1,2), c("bcr_patient_barcode", "ajcc_tumor_pathologic_pt")]
+brca_samples <- brca_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+brca_samples$bcr_patient_barcode <- gsub("-", "_", brca_samples$bcr_patient_barcode)
+# select samples with positive/negative margin status and primary tumor only [01A]
+brca_samples_filtered <- brca_samples %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+low_grade_tumor = c("T1", "T1a", "T1b","T1c","T2","T2a","T2b")
+brca_samples_filtered$tumor_status <- ifelse(brca_samples_filtered$ajcc_tumor_pathologic_pt %in% low_grade_tumor, "low_grade", "high_grade")
+brca_samples_filtered <- filter(brca_samples_filtered, ajcc_tumor_pathologic_pt != "TX")
+brca_samples_filtered$tumor_pathologic_clean <- ifelse(brca_samples_filtered$ajcc_tumor_pathologic_pt %in% c("T1","T1a","T1b","T1c"),"T1",ifelse(brca_samples_filtered$ajcc_tumor_pathologic_pt %in% c("T2","T2a","T2b"),"T2",ifelse(brca_samples_filtered$ajcc_tumor_pathologic_pt %in% c("T3","T3a"),"T3",ifelse(brca_samples_filtered$ajcc_tumor_pathologic_pt %in% c("T4","T4b","T4d"),"T4","TX"))))
+```
+
+```{r}
+transposed_brca_count_df <- t(brca_count_df)
+colnames(transposed_brca_count_df) <- transposed_brca_count_df["gencode_id", ]
+transposed_brca_count_df <- transposed_brca_count_df[rownames(transposed_brca_count_df) != "gencode_id", ]
+transposed_brca_count_df <- as.data.frame(transposed_brca_count_df)
+
+brca_samples_stage <- brca_samples_filtered[,c(3,5)]
+brca_samples_stage <- as.data.frame(brca_samples_stage)
+rownames(brca_samples_stage) <- brca_samples_stage$primary_tumor_sample
+
+# brca_samples_stage$primary_tumor_sample <- NULL
+
+counts_stage_df <- merge(transposed_brca_count_df,brca_samples_stage,by = 0)
+counts_stage_df$Row.names <- NULL
+rownames(counts_stage_df) <- counts_stage_df$primary_tumor_sample
+counts_stage_df$primary_tumor_sample <- NULL
+```
+
+```{r}
+trait_df <- data.frame(
+  tumor_stage = counts_stage_df$tumor_pathologic_clean,
+  row.names = rownames(counts_stage_df)
+)
+trait_df$tumor_stage_num <- as.numeric(factor(trait_df$tumor_stage, 
+                             levels = c("T1","T2","T3","T4")))
+counts_stage_df$tumor_pathologic_clean <- NULL
+```
+
+```{r}
+expr_matrix <- apply(counts_stage_df, 2, as.numeric)
+rownames(expr_matrix) <- rownames(counts_stage_df)
+gsg <- goodSamplesGenes(expr_matrix, verbose = 3)
+expr_matrix <- expr_matrix[gsg$goodSamples, gsg$goodGenes]
+```
+```{r}
+sampleTree <- hclust(dist(expr_matrix), method = "average")
+plot(sampleTree, main = "Sample clustering to detect outliers", cex = 0.6)
+```
+
+```{r}
+powers <- c(1:10, seq(12, 20, 2))
+
+sft <- pickSoftThreshold(expr_matrix, 
+                          powerVector = powers, 
+                          verbose = 5,
+                          networkType = "signed")
+
+# Plot to choose power
+par(mfrow = c(1,2))
+plot(sft$fitIndices[,1], -sign(sft$fitIndices[,3])*sft$fitIndices[,2],
+     xlab = "Soft Threshold (power)",
+     ylab = "Scale Free Topology Model Fit (R^2)",
+     main = "Scale independence")
+abline(h = 0.85, col = "red")  # aim for R^2 > 0.85
+
+plot(sft$fitIndices[,1], sft$fitIndices[,5],
+     xlab = "Soft Threshold (power)",
+     ylab = "Mean Connectivity",
+     main = "Mean connectivity")
+```
+```{r}
+# Set power based on Step 4 plot (commonly 6-12 for signed networks)
+softPower <- 8  # replace with your chosen value
+
+bwnet <- blockwiseModules(
+  expr_matrix,
+  power = softPower,
+  networkType = "signed",
+  TOMType = "signed",
+  minModuleSize = 30,
+  mergeCutHeight = 0.25,
+  numericLabels = FALSE,
+  pamRespectsDendro = FALSE,
+  verbose = 3
+)
+
+# See how many modules and their sizes
+table(bwnet$colors)
+```
+
+```{r}
+# Get module eigengenes
+MEs <- bwnet$MEs
+
+# Match trait data to same sample order
+# trait_df_ordered <- trait_df[rownames(MEs), , drop = FALSE]
+# Encode tumor stage as multiple binary columns (one-hot) OR include multiple clinical vars
+
+counts_stage_df <- merge(transposed_brca_count_df,brca_samples_stage,by = 0)
+counts_stage_df$Row.names <- NULL
+rownames(counts_stage_df) <- counts_stage_df$primary_tumor_sample
+counts_stage_df$primary_tumor_sample <- NULL
+
+trait_matrix <- data.frame(
+  T1 = as.numeric(counts_stage_df$tumor_pathologic_clean == "T1"),
+  T2 = as.numeric(counts_stage_df$tumor_pathologic_clean == "T2"),
+  T3 = as.numeric(counts_stage_df$tumor_pathologic_clean == "T3"),
+  T4 = as.numeric(counts_stage_df$tumor_pathologic_clean == "T4"),
+  row.names = rownames(counts_stage_df)
+)
+
+# common <- intersect(rownames(MEs), rownames(trait_matrix))
+# MEs_matched <- MEs[common, ]
+# trait_matched <- trait_matrix[common, ]
+
+trait_matrix_ordered <- trait_matrix[rownames(MEs), ]
+
+
+# Recalculate correlations
+moduleTraitCor <- cor(MEs, trait_matrix_ordered, use = "p")
+moduleTraitPval <- corPvalueStudent(moduleTraitCor, nrow(expr_matrix))
+
+str(moduleTraitCor)
+# trait_matrix_ordered <- trait_matrix[rownames(MEs), ]
+# 
+# # Recalculate correlations
+# moduleTraitCor <- cor(MEs, trait_matrix_ordered, use = "p")
+# moduleTraitPval <- corPvalueStudent(moduleTraitCor, nrow(expr_matrix))
+# 
+# str(moduleTraitCor)  # should now be 33 x 5
+# 
+# # Correlate
+# moduleTraitCor <- cor(MEs, trait_df_ordered$tumor_stage_num, use = "p")
+# moduleTraitPval <- corPvalueStudent(moduleTraitCor, nrow(expr_matrix))
+
+# Heatmap
+# textMatrix <- paste0(signif(moduleTraitCor, 2), "\n(", signif(moduleTraitPval, 1), ")")
+# labeledHeatmap(
+#   Matrix = moduleTraitCor,
+#   xLabels = "Tumor Stage",
+#   yLabels = colnames(MEs),
+#   colorLabels = FALSE,
+#   colors = blueWhiteRed(50),
+#   textMatrix = textMatrix,
+#   setStdMargins = FALSE,
+#   cex.text = 0.5,
+#   main = "Module-Trait Relationships"
+# )
+textMatrix <- paste0(signif(moduleTraitCor, 2), "\n(", signif(moduleTraitPval, 1), ")")
+
+labeledHeatmap(
+  Matrix = moduleTraitCor,
+  xLabels = colnames(trait_matrix_ordered),
+  yLabels = colnames(MEs),
+  colorLabels = FALSE,
+  colors = blueWhiteRed(50),
+  textMatrix = textMatrix,
+  setStdMargins = FALSE,
+  cex.text = 0.5,
+  main = "Module-Trait Relationships"
+)
+```
+
+```{r}
+module <- "magenta"
+module_genes <- names(bwnet$colors)[bwnet$colors == module]
+
+hub_genes <- data.frame(
+  gene = module_genes,
+  MM = MM[module_genes, paste0("MEmagenta")],
+  GS = GS[module_genes, 1]
+) |>
+  dplyr::filter(abs(MM) > 0.8) |>  # MM only
+  dplyr::filter(abs(GS) > 0.01)
+hub_genes$gene_clean <- gsub("\\..*", "", hub_genes$gene)
+enrich_result <- enrichGO(
+  gene = hub_genes$gene_clean,
+  OrgDb = org.Hs.eg.db,
+  keyType = "ENSEMBL",
+  ont = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05
+)
+
+dotplot(enrich_result, title = "Magenta Module Hub Genes - GO Biological Process")
+barplot(enrich_result, title = "Magenta Module Hub Genes")
+```
+
+```{r}
+MEs_plot <- MEs
+MEs_plot$sample <- rownames(MEs)
+MEs_plot$stage <- counts_stage_df[rownames(MEs), "tumor_pathologic_clean"]
+MEs_plot$stage <- factor(MEs_plot$stage, levels = c("T1", "T2", "T3", "T4"))
+
+# Pivot to long format
+MEs_long <- MEs_plot |>
+  pivot_longer(cols = starts_with("ME"),
+               names_to = "module",
+               values_to = "eigengene") |>
+  mutate(module = gsub("ME", "", module))  # clean up name
+
+# Option 1: Plot ALL modules faceted
+ggplot(MEs_long, aes(x = stage, y = eigengene, fill = stage)) +
+  geom_boxplot(outlier.size = 0.5) +
+  facet_wrap(~ module, scales = "free_y") +
+  theme_bw() +
+  labs(title = "Module Eigengene Expression Across Tumor Stages",
+       x = "Tumor Stage", y = "Eigengene Value") +
+  theme(legend.position = "none")
+```
+
+```{r}
+# Step 1: Get genes from your modules of interest
+modules_of_interest <- c("magenta", "midnightblue", "green", "cyan","tan")  # replace with yours
+
+gene_module_df <- data.frame(
+  gene_id = names(bwnet$colors),
+  module = bwnet$colors
+) |> filter(module %in% modules_of_interest)
+
+expr_scaled <- t(scale(t(expr_matrix)))  # scale across samples per gene
+
+submod_df <- expr_scaled[, gene_module_df$gene_id] |>
+  as.data.frame() |>
+  mutate(sample = rownames(expr_scaled),
+         stage = counts_stage_df[rownames(expr_scaled), "tumor_pathologic_clean"]) |>
+  filter(stage != "TX") |>
+  mutate(stage = factor(stage, levels = c("T1", "T2", "T3", "T4"))) |>
+  pivot_longer(cols = -c(sample, stage),
+               names_to = "gene_id",
+               values_to = "value") |>
+  left_join(gene_module_df, by = "gene_id") |>
+  group_by(gene_id, stage, module) |>
+  summarise(value = mean(value), .groups = "drop")  # mean z-score per stage
+
+# Replot
+submod_df |>
+  ggplot(aes(x = stage, y = value, group = gene_id)) +
+  geom_line(aes(color = module), alpha = 0.2) +
+  stat_summary(aes(group = module, color = "mean"),  # bold mean line
+               fun = mean, geom = "line", linewidth = 2) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +  # reference line
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90)) +
+  facet_grid(rows = vars(module)) +
+  labs(x = "Tumor Stage", y = "Scaled Expression (Z-score)",
+       title = "Gene Expression Across Tumor Stages by Module")
+
+# Extract hub genes for all modules at once
+hub_genes_all <- lapply(modules_of_interest, function(mod) {
+  mod_genes <- names(bwnet$colors)[bwnet$colors == mod]
+  data.frame(
+    gene = mod_genes,
+    MM = MM[mod_genes, paste0("ME", mod)],
+    GS = GS[mod_genes, 1],
+    module = mod
+  )
+}) |> bind_rows() |>
+  group_by(module) |>
+  arrange(desc(abs(MM))) |>
+  slice_head(n = 20) |>  # top 20 hub genes per module by MM
+  ungroup()
+
+# Check you have genes from all 3 modules
+table(hub_genes_all$module)
+
+# Now replot
+submod_df |>
+  filter(gene_id %in% hub_genes_all$gene) |>
+  ggplot(aes(x = stage, y = value, group = gene_id)) +
+  geom_line(aes(color = module), alpha = 0.6, linewidth = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90)) +
+  facet_grid(rows = vars(module)) +
+  labs(x = "Tumor Stage", y = "Scaled Expression (Z-score)",
+       title = "Hub Gene Expression Across Tumor Stages")
+```
+
+## Margin Status
+```{r}
+# ── SAMPLE INFO ───────────────────────────────────────────────────────────────
+brca_samples <- brca_annot[-c(1,2), c("bcr_patient_barcode", "margin_status")]
+brca_samples <- brca_samples %>%
+  mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+brca_samples$bcr_patient_barcode <- gsub("-", "_", brca_samples$bcr_patient_barcode)
+
+# Keep only Positive/Negative margin samples and primary tumor [01A]
+brca_samples_filtered <- brca_samples %>%
+  filter(margin_status %in% c("Positive", "Negative")) %>%
+  mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+
+brca_samples_margin <- brca_samples_filtered[, c("primary_tumor_sample", "margin_status")]
+brca_samples_margin <- as.data.frame(brca_samples_margin)
+rownames(brca_samples_margin) <- brca_samples_margin$primary_tumor_sample
+```
+
+```{r}
+# ── MERGE COUNTS + TRAITS ─────────────────────────────────────────────────────
+counts_margin_df <- merge(transposed_brca_count_df, brca_samples_margin, by = 0)
+counts_margin_df$Row.names <- NULL
+rownames(counts_margin_df) <- counts_margin_df$primary_tumor_sample
+counts_margin_df$primary_tumor_sample <- NULL
+```
+
+```{r}
+
+# ── EXPRESSION MATRIX ─────────────────────────────────────────────────────────
+expr_matrix <- apply(counts_margin_df[, !colnames(counts_margin_df) %in% "margin_status"],
+                     2, as.numeric)
+# Keep only top 25% most variable genes — WGCNA doesn't need the rest
+gene_vars <- apply(expr_matrix, 2, var)
+var_threshold <- quantile(gene_vars, 0.75)
+expr_matrix <- expr_matrix[, gene_vars >= var_threshold]
+dim(expr_matrix)  # check — should be ~5,000–6,000 genes
+rownames(expr_matrix) <- rownames(counts_margin_df)
+
+gsg <- goodSamplesGenes(expr_matrix, verbose = 3)
+expr_matrix <- expr_matrix[gsg$goodSamples, gsg$goodGenes]
+```
+
+```{r}
+# ── TRAIT MATRIX (binary: 1 = Positive, 0 = Negative) ────────────────────────
+trait_matrix <- data.frame(
+  margin_positive = as.numeric(counts_margin_df[rownames(expr_matrix), "margin_status"] == "Positive"),
+  row.names = rownames(expr_matrix)
+)
+```
+
+```{r}
+# ── MODULE-TRAIT CORRELATION ──────────────────────────────────────────────────
+trait_matrix_ordered <- trait_matrix[rownames(MEs), , drop = FALSE]
+
+moduleTraitCor  <- cor(MEs, trait_matrix_ordered, use = "p")
+moduleTraitPval <- corPvalueStudent(moduleTraitCor, nrow(expr_matrix))
+
+textMatrix <- paste0(signif(moduleTraitCor, 2), "\n(", signif(moduleTraitPval, 1), ")")
+
+labeledHeatmap(
+  Matrix        = moduleTraitCor,
+  xLabels       = "Margin Status (Positive)",
+  yLabels       = colnames(MEs),
+  colorLabels   = FALSE,
+  colors        = blueWhiteRed(50),
+  textMatrix    = textMatrix,
+  setStdMargins = FALSE,
+  cex.text      = 0.5,
+  main          = "Module-Trait Relationships: Surgical Margin Status"
+)
+```
+
+```{r}
+# ── EIGENGENE BOXPLOTS ────────────────────────────────────────────────────────
+MEs_plot <- MEs
+MEs_plot$sample  <- rownames(MEs)
+MEs_plot$margin  <- counts_margin_df[rownames(MEs), "margin_status"]
+MEs_plot$margin  <- factor(MEs_plot$margin, levels = c("Negative", "Positive"))
+
+MEs_long <- MEs_plot |>
+  pivot_longer(cols = starts_with("ME"),
+               names_to  = "module",
+               values_to = "eigengene") |>
+  mutate(module = gsub("ME", "", module))
+
+ggplot(MEs_long, aes(x = margin, y = eigengene, fill = margin)) +
+  geom_boxplot(outlier.size = 0.5) +
+  facet_wrap(~ module, scales = "free_y") +
+  theme_bw() +
+  labs(title = "Module Eigengene Expression by Surgical Margin Status",
+       x = "Margin Status", y = "Eigengene Value") +
+  theme(legend.position = "none")
+```
+
+```{r}
+# ── HUB GENE LINE PLOTS ───────────────────────────────────────────────────────
+modules_of_interest <- c("magenta", "midnightblue", "green", "cyan", "tan")
+
+gene_module_df <- data.frame(
+  gene_id = names(bwnet$colors),
+  module  = bwnet$colors
+) |> filter(module %in% modules_of_interest)
+
+expr_scaled <- t(scale(t(expr_matrix)))
+
+submod_df <- expr_scaled[, gene_module_df$gene_id] |>
+  as.data.frame() |>
+  mutate(
+    sample = rownames(expr_scaled),
+    margin = counts_margin_df[rownames(expr_scaled), "margin_status"]
+  ) |>
+  filter(margin %in% c("Negative", "Positive")) |>
+  mutate(margin = factor(margin, levels = c("Negative", "Positive"))) |>
+  pivot_longer(cols = -c(sample, margin),
+               names_to  = "gene_id",
+               values_to = "value") |>
+  left_join(gene_module_df, by = "gene_id") |>
+  group_by(gene_id, margin, module) |>
+  summarise(value = mean(value), .groups = "drop")
+
+hub_genes_all <- lapply(modules_of_interest, function(mod) {
+  mod_genes <- names(bwnet$colors)[bwnet$colors == mod]
+  data.frame(
+    gene   = mod_genes,
+    MM     = MM[mod_genes, paste0("ME", mod)],
+    GS     = GS[mod_genes, 1],
+    module = mod
+  )
+}) |> bind_rows() |>
+  group_by(module) |>
+  arrange(desc(abs(MM))) |>
+  slice_head(n = 20) |>
+  ungroup()
+
+submod_df |>
+  filter(gene_id %in% hub_genes_all$gene) |>
+  ggplot(aes(x = margin, y = value, group = gene_id)) +
+  geom_line(aes(color = module), alpha = 0.6, linewidth = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  facet_grid(rows = vars(module)) +
+  labs(x = "Margin Status", y = "Scaled Expression (Z-score)",
+       title = "Hub Gene Expression by Surgical Margin Status")
+```
+

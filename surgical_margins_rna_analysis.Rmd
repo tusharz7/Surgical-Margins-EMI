@@ -1,0 +1,473 @@
+---
+title: "Surgical Margins RNA analysis"
+author: "Vaidhyanathan Mahaganapathy"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+install.packages("devtools")
+library(devtools)
+#devtools::install_github("eitm-org/easydars")
+library(easydars)
+```
+
+```{r packages, include=FALSE}
+install.packages("remotes")
+
+remotes::install_version("dplyr", version = "1.1.4")
+remotes::install_version("janitor", version = "2.2.1")
+remotes::install_version("tidyverse", version = "2.0.0")
+remotes::install_version("purrr", version = "1.1.0")
+remotes::install_version("readr", version = "2.1.5")
+remotes::install_version("knitr", version = "1.50")
+remotes::install_version("survminer", version = "0.5.1")
+remotes::install_version("survival", version = "3.8-3")
+
+
+library(DESeq2)
+library(EnhancedVolcano)
+library(dplyr)
+library(pheatmap)
+library(janitor)
+library(tidyverse)
+library(purrr)
+library(fgsea)
+library(readr)
+library(knitr)
+```
+
+The STAR counts from UCSC Xena for TCGA-BRCA, TCGA-HNSC and TCGA-SARC samples were added to the dataset and only primary tumors (-01A) and those with documented surgical margin status was filtered in.
+
+File that contains information on gene name, which chromosome it's located on, and where
+```{r gene_names, include=FALSE}
+gencode_map <- read.table(file = "data/gencode.v36.annotation.gtf.gene.probemap", header = TRUE) %>% 
+  clean_names()
+```
+
+Read in the star count values for all 3 cancer types. (basically just a matrix of the results of RNA-seq)
+```{r counts_input, include=FALSE}
+brca_count_df <- read.table(file = "/mnt/datastore/scratch/big_projects/surgical_margins/surgical-margins-data/TCGA-BRCA.star_counts.tsv", header = TRUE) %>%
+  clean_names()
+
+colnames(brca_count_df)[1] <- "gencode_id"
+brca_count_df_raw <- subset(brca_count_df, select=-c(gencode_id)) # get rid of gencode_id so you only have raw counts numbers left
+brca_count_df_raw <- data.frame(lapply(brca_count_df_raw, function(x) (round((2^x) -1)))) # convert log2 val back into raw counts 
+brca_count_df_raw <- cbind(brca_count_df$gencode_id, brca_count_df_raw) # add gencode_id back 
+
+hnsc_count_df <- read.table(file = "/mnt/datastore/scratch/big_projects/surgical_margins/surgical-margins-data/TCGA-HNSC.star_counts.tsv", header = TRUE) %>%
+  clean_names()
+colnames(hnsc_count_df)[1] <- "gencode_id"
+hnsc_count_df_raw <- subset(hnsc_count_df, select=-c(gencode_id))
+hnsc_count_df_raw <- data.frame(lapply(hnsc_count_df_raw, function(x) (round((2^x) -1))))
+hnsc_count_df_raw <- cbind(hnsc_count_df$gencode_id, hnsc_count_df_raw)
+
+sarc_count_df <- read.table(file = "/mnt/datastore/scratch/big_projects/surgical_margins/surgical-margins-data/TCGA-SARC.star_counts.tsv", header = TRUE) %>%
+  clean_names()
+colnames(sarc_count_df)[1] <- "gencode_id"
+sarc_count_df_raw <- subset(sarc_count_df, select=-c(gencode_id))
+sarc_count_df_raw <- data.frame(lapply(sarc_count_df_raw, function(x) (round((2^x) -1))))
+sarc_count_df_raw <- cbind(sarc_count_df$gencode_id, sarc_count_df_raw)
+```
+
+```{r sample_info, include=FALSE}
+brca_annot <- read_csv("data/nationwidechildrens.org_clinical_patient_brca.csv") %>% # this file is patient information like age. so basically you use the star counts for the specific tumor sample to get the RNA-seq, then you use this file to figure out positive/negative margin and to get the sample name 
+  clean_names()
+
+brca_samples <- brca_annot[-c(1,2), c("bcr_patient_barcode","margin_status")] # keep only barcode + margin status
+brca_samples <- brca_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode), margin_status = tolower(margin_status)) # make it all lowercase 
+brca_samples$bcr_patient_barcode <- gsub("-", "_", brca_samples$bcr_patient_barcode) # more formatting 
+brca_samples_filtered <- brca_samples %>% filter(margin_status %in% c("positive", "negative")) #only keep positive/negative samples
+brca_samples_filtered <- brca_samples_filtered %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+
+hnsc_annot <- read_csv("data/nationwidechildrens.org_clinical_patient_hnsc.csv") %>%
+  clean_names()
+
+hnsc_samples <- hnsc_annot[-c(1,2), c("bcr_patient_barcode","margin_status")]
+hnsc_samples <- hnsc_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode), margin_status = tolower(margin_status))
+hnsc_samples$bcr_patient_barcode <- gsub("-", "_", hnsc_samples$bcr_patient_barcode)
+hnsc_samples_filtered <- hnsc_samples %>% filter(margin_status %in% c("positive", "negative"))
+hnsc_samples_filtered <- hnsc_samples_filtered %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+
+sarc_annot <- read_csv("data/nationwidechildrens.org_clinical_patient_sarc.csv") %>%
+  clean_names()
+
+
+sarc_samples <- sarc_annot[-c(1,2), c("bcr_patient_barcode","margin_status")]
+sarc_samples <- sarc_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode), margin_status = tolower(margin_status))
+sarc_samples$bcr_patient_barcode <- gsub("-", "_", sarc_samples$bcr_patient_barcode)
+sarc_samples_filtered <- sarc_samples %>% filter(margin_status %in% c("positive", "negative"))
+sarc_samples_filtered <- sarc_samples_filtered %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+```
+
+```{r brca_deseq2, echo=FALSE}
+brca_count_data <- brca_count_df_raw[ , names(brca_count_df_raw) %in% brca_samples_filtered$primary_tumor_sample] # make sure all of the patients in the samples ID's match basically 
+brca_sample_order <- sort(colnames(brca_count_data))
+brca_count_data <- brca_count_data[, brca_sample_order] 
+brca_count_data <- cbind(brca_count_df$gencode_id, brca_count_data) 
+colnames(brca_count_data)[1] <- "gene_id" 
+brca_count_data$gene_name <- gencode_map$gene[match(brca_count_data$gene_id, gencode_map$id)]
+brca_samples_match <- brca_samples_filtered %>% filter(primary_tumor_sample %in% c(brca_sample_order))
+
+brca_count_mat <- brca_count_data %>% 
+  column_to_rownames(var = "gene_id") %>%
+  dplyr::select(-gene_name) %>%
+  clean_names()
+brca_dds <- DESeqDataSetFromMatrix(countData = brca_count_mat,
+                              colData = brca_samples_match,
+                              design = ~ margin_status)
+brca_DEs <- DESeq(brca_dds)
+resultsNames(brca_DEs)
+brca_res <- results(brca_DEs,
+               pAdjustMethod = "BH",  
+               name = "margin_status_positive_vs_negative",  
+               alpha = 0.05,          
+               independentFiltering = TRUE)
+```
+
+```{r pca, echo=FALSE}
+brca_pca <- DE_pca(dds = brca_DEs, 
+                  xvar = "margin_status")
+print(brca_pca)
+```
+
+```{r volcano plot, fig.height = 8, fig.width = 15, echo=FALSE}
+brca_volcanoplot <- DE_table_volcano(count_df = brca_count_data,
+                                    dds = brca_DEs,
+                                    res = brca_res,
+                                    shrinkage_method = "ashr",
+                                    xvar = "margin_status",
+                                    name_of_comparison = "margin_status_positive_vs_negative",
+                                    first_group = "Positive",
+                                    second_group = "Negative"
+                                    )
+print(brca_volcanoplot$volcano_plot)
+
+brca_DE_genes <- brca_volcanoplot$de_genes
+
+```
+
+```{r hnsc_deseq2, echo=FALSE}
+hnsc_count_data <- hnsc_count_df_raw[ , names(hnsc_count_df_raw) %in% hnsc_samples_filtered$primary_tumor_sample]
+hnsc_sample_order <- sort(colnames(hnsc_count_data))
+hnsc_count_data <- hnsc_count_data[, hnsc_sample_order]
+hnsc_count_data <- cbind(hnsc_count_df$gencode_id, hnsc_count_data)
+colnames(hnsc_count_data)[1] <- "gene_id"
+hnsc_count_data$gene_name <- gencode_map$gene[match(hnsc_count_data$gene_id, gencode_map$id)]
+hnsc_samples_match <- hnsc_samples_filtered %>% filter(primary_tumor_sample %in% c(hnsc_sample_order))
+
+hnsc_count_mat <- hnsc_count_data %>% 
+  column_to_rownames(var = "gene_id") %>%
+  dplyr::select(-gene_name) %>%
+  clean_names()
+hnsc_dds <- DESeqDataSetFromMatrix(countData = hnsc_count_mat,
+                              colData = hnsc_samples_match,
+                              design = ~ margin_status)
+hnsc_DEs <- DESeq(hnsc_dds)
+resultsNames(hnsc_DEs)
+hnsc_res <- results(hnsc_DEs,
+               pAdjustMethod = "BH",  
+               name = "margin_status_positive_vs_negative",  
+               alpha = 0.05,          
+               independentFiltering = TRUE)
+```
+
+```{r hnsc_pca, echo=FALSE}
+hnsc_pca <- DE_pca(dds = hnsc_DEs, 
+                  xvar = "margin_status")
+print(hnsc_pca)
+```
+
+```{r hnsc volcano plot, fig.height = 8, fig.width = 15, echo=FALSE}
+hnsc_volcanoplot <- DE_table_volcano(count_df = hnsc_count_data,
+                                    dds = hnsc_DEs,
+                                    res = hnsc_res,
+                                    shrinkage_method = "ashr",
+                                    xvar = "margin_status",
+                                    name_of_comparison = "margin_status_positive_vs_negative",
+                                    first_group = "Positive",
+                                    second_group = "Negative"
+                                    )
+print(hnsc_volcanoplot$volcano_plot)
+
+hnsc_DE_genes <- hnsc_volcanoplot$de_genes
+```
+
+```{r sarc_deseq2, echo=FALSE}
+sarc_count_data <- sarc_count_df_raw[ , names(sarc_count_df_raw) %in% sarc_samples_filtered$primary_tumor_sample]
+sarc_sample_order <- sort(colnames(sarc_count_data))
+sarc_count_data <- sarc_count_data[, sarc_sample_order]
+sarc_count_data <- cbind(sarc_count_df$gencode_id, sarc_count_data)
+colnames(sarc_count_data)[1] <- "gene_id"
+sarc_count_data$gene_name <- gencode_map$gene[match(sarc_count_data$gene_id, gencode_map$id)]
+sarc_samples_match <- sarc_samples_filtered %>% filter(primary_tumor_sample %in% c(sarc_sample_order))
+
+sarc_count_mat <- sarc_count_data %>% 
+  column_to_rownames(var = "gene_id") %>%
+  dplyr::select(-gene_name) %>%
+  clean_names()
+sarc_dds <- DESeqDataSetFromMatrix(countData = sarc_count_mat,
+                              colData = sarc_samples_match,
+                              design = ~ margin_status)
+sarc_DEs <- DESeq(sarc_dds)
+resultsNames(sarc_DEs)
+sarc_res <- results(sarc_DEs,
+               pAdjustMethod = "BH",  
+               name = "margin_status_positive_vs_negative",  
+               alpha = 0.05,          
+               independentFiltering = TRUE)
+```
+
+```{r sarc_pca, echo=FALSE}
+sarc_pca <- DE_pca(dds = sarc_DEs, 
+                  xvar = "margin_status")
+print(sarc_pca)
+```
+
+```{r sarc volcano plot, fig.height = 8, fig.width = 15, echo=FALSE}
+sarc_volcanoplot <- DE_table_volcano(count_df = sarc_count_data,
+                                    dds = sarc_DEs,
+                                    res = sarc_res,
+                                    shrinkage_method = "ashr",
+                                    xvar = "margin_status",
+                                    name_of_comparison = "margin_status_positive_vs_negative",
+                                    first_group = "Positive",
+                                    second_group = "Negative"
+                                    )
+print(sarc_volcanoplot$volcano_plot)
+
+sarc_DE_genes <- sarc_volcanoplot$de_genes
+```
+
+List of overlapping DE genes across BRCA, HNSC and SARC
+
+```{r overlap, echo=FALSE}
+shared_de_genes <- Reduce(intersect, list(brca_DE_genes[, 2], hnsc_DE_genes[, 2], sarc_DE_genes[, 2]))
+print(shared_de_genes)
+shared_brca_de <- brca_DE_genes %>% filter(gene_id %in% c(shared_de_genes))
+shared_brca_de <- shared_brca_de[, 1:8]
+print(shared_brca_de)
+
+shared_hnsc_de <- hnsc_DE_genes %>% filter(gene_id %in% c(shared_de_genes))
+shared_hnsc_de <- shared_hnsc_de[, 1:8]
+print(shared_hnsc_de)
+
+shared_sarc_de <- sarc_DE_genes %>% filter(gene_id %in% c(shared_de_genes))
+shared_sarc_de <- shared_sarc_de[, 1:8]
+print(shared_sarc_de)
+```
+
+Prepare rankings and run GSEA for BRCA
+```{r ranking_brca, echo=FALSE}
+fgsea_bpparam <- BiocParallel::SerialParam()
+
+brca_fc <- brca_volcanoplot$res_shrink$log2FoldChange
+brca_p_val <- brca_volcanoplot$res_shrink$pvalue
+brca_rownames <- brca_volcanoplot$res_shrink$gene_name
+
+brca_rankings <- prepare_rankings(log2foldchange = brca_fc, pvalues = brca_p_val, row_names = brca_rownames)
+brca_genes <- toupper(brca_count_data$gene_name)
+hallmark_gmt_file <- "data/h.all.v2024.1.Hs.symbols.gmt"
+reactome_gmt_file <- "data/c2.cp.reactome.v2024.1.Hs.symbols.gmt"
+brca_hmk_pathways <- prepare_gmt(hallmark_gmt_file, brca_genes)
+brca_fgsea_hmk_res <- fgsea(
+  brca_hmk_pathways,
+  brca_rankings,
+  nPermSimple = 10000,
+  BPPARAM = fgsea_bpparam
+)
+print(brca_fgsea_hmk_res)
+brca_rtme_pathways <- prepare_gmt(reactome_gmt_file, brca_genes)
+brca_fgsea_rtme_res <- fgsea(
+  brca_rtme_pathways,
+  brca_rankings,
+  nPermSimple = 10000,
+  BPPARAM = fgsea_bpparam
+)
+print(brca_fgsea_rtme_res)
+
+# Save BRCA FGSEA results so proteomics_analysis.Rmd can compare against them
+dir.create("results", showWarnings = FALSE)
+saveRDS(brca_fgsea_hmk_res, file = "results/brca_fgsea_hmk_res.RDS")
+saveRDS(brca_fgsea_rtme_res, file = "results/brca_fgsea_rtme_res.RDS")
+```
+
+Prepare rankings and run GSEA for HNSC
+```{r ranking_hnsc, echo=FALSE}
+hnsc_fc <- hnsc_volcanoplot$res_shrink$log2FoldChange
+hnsc_p_val <- hnsc_volcanoplot$res_shrink$pvalue
+hnsc_rownames <- hnsc_volcanoplot$res_shrink$gene_name
+
+hnsc_rankings <- prepare_rankings(log2foldchange = hnsc_fc, pvalues = hnsc_p_val, row_names = hnsc_rownames)
+hnsc_genes <- toupper(hnsc_count_data$gene_name)
+hallmark_gmt_file <- "data/h.all.v2024.1.Hs.symbols.gmt"
+reactome_gmt_file <- "data/c2.cp.reactome.v2024.1.Hs.symbols.gmt"
+hnsc_hmk_pathways <- prepare_gmt(hallmark_gmt_file, hnsc_genes)
+hnsc_fgsea_hmk_res <- fgsea(
+  hnsc_hmk_pathways,
+  hnsc_rankings,
+  nPermSimple = 10000,
+  BPPARAM = fgsea_bpparam
+)
+print(hnsc_fgsea_hmk_res)
+hnsc_rtme_pathways <- prepare_gmt(reactome_gmt_file, hnsc_genes)
+hnsc_fgsea_rtme_res <- fgsea(
+  hnsc_rtme_pathways,
+  hnsc_rankings,
+  nPermSimple = 10000,
+  BPPARAM = fgsea_bpparam
+)
+print(hnsc_fgsea_rtme_res)
+```
+
+Prepare rankings and run GSEA for SARC
+```{r ranking_sarc, echo=FALSE}
+sarc_fc <- sarc_volcanoplot$res_shrink$log2FoldChange
+sarc_p_val <- sarc_volcanoplot$res_shrink$pvalue
+sarc_rownames <- sarc_volcanoplot$res_shrink$gene_name
+
+sarc_rankings <- prepare_rankings(log2foldchange = sarc_fc, pvalues = sarc_p_val, row_names = sarc_rownames)
+sarc_genes <- toupper(sarc_count_data$gene_name)
+hallmark_gmt_file <- "data/h.all.v2024.1.Hs.symbols.gmt"
+reactome_gmt_file <- "data/c2.cp.reactome.v2024.1.Hs.symbols.gmt"
+sarc_hmk_pathways <- prepare_gmt(hallmark_gmt_file, sarc_genes)
+sarc_fgsea_hmk_res <- fgsea(
+  sarc_hmk_pathways,
+  sarc_rankings,
+  nPermSimple = 10000,
+  BPPARAM = fgsea_bpparam
+)
+print(sarc_fgsea_hmk_res)
+sarc_rtme_pathways <- prepare_gmt(reactome_gmt_file, sarc_genes)
+sarc_fgsea_rtme_res <- fgsea(
+  sarc_rtme_pathways,
+  sarc_rankings,
+  nPermSimple = 10000,
+  BPPARAM = fgsea_bpparam
+)
+print(sarc_fgsea_rtme_res)
+```
+
+
+finding 20 most differentially expressed genes 
+```{r}
+#BRCA filtering
+brca_DE_genes_sorted <- brca_DE_genes %>%
+  arrange(desc(abs(log2FoldChange)))
+
+head(brca_DE_genes_sorted$gene_name, 20)
+
+#HNSC filtering
+hnsc_DE_genes_sorted <- hnsc_DE_genes %>%
+  arrange(desc(abs(log2FoldChange)))
+
+head(hnsc_DE_genes_sorted$gene_name, 20)
+
+#SARC filtering
+sarc_DE_genes_sorted <- sarc_DE_genes %>%
+  arrange(desc(abs(log2FoldChange)))
+
+head(sarc_DE_genes_sorted$gene_name, 20)
+```
+
+
+finding top 20 DE pathways 
+```{r}
+#BRCA filtering 
+brca_fgsea_hmk_res_sorted <- brca_fgsea_hmk_res %>%
+  filter(!is.na(NES)) %>%
+  arrange(desc(abs(NES)))
+
+head(brca_fgsea_hmk_res_sorted$pathway, 20)
+
+#HNSC filtering
+hnsc_fgsea_hmk_res_sorted <- hnsc_fgsea_hmk_res %>%
+  filter(!is.na(NES)) %>%
+  arrange(desc(abs(NES)))
+
+head(hnsc_fgsea_hmk_res_sorted$pathway, 20)
+
+#SARC filtering
+sarc_fgsea_hmk_res_sorted <- sarc_fgsea_hmk_res %>%
+  filter(!is.na(NES)) %>%
+  arrange(desc(abs(NES)))
+
+head(sarc_fgsea_hmk_res_sorted$pathway, 20)
+```
+
+
+# matching with proteomic database (brca)
+```{r}
+rna_samples <- colnames(brca_count_df_raw)[-1]   # remove gencode_id column
+rna_samples <- rna_samples[grepl("_01a$", rna_samples)]
+
+brca_rna_patients <- toupper(gsub("_", "-", sub("_01A?$", "", rna_samples, ignore.case = TRUE)))
+cptac <- read.csv("CPTAC-TCGA/PDC_study_clinical_07282026_141945.csv")
+cptac_ids <- toupper(cptac$Case.Submitter.ID)
+intersect(brca_rna_patients, cptac_ids)
+cptac_ids <- trimws(toupper(cptac$Case.Submitter.ID))
+length(intersect(brca_rna_patients, cptac_ids))
+
+overlap <- intersect(brca_rna_patients, cptac$Case.Submitter.ID)
+length(overlap)
+```
+
+# matching with proteomic database (hnsc)
+```{r}
+# Make the barcodes the same format
+brca_samples_filtered$bcr_patient_barcode <-
+  toupper(gsub("_", "-", brca_samples_filtered$bcr_patient_barcode))
+
+# Keep only the overlapping patients
+cptac_margin <- brca_samples_filtered %>%
+  filter(bcr_patient_barcode %in% overlap)
+
+# Count positive vs negative margins
+table(cptac_margin$margin_status)
+```
+
+
+```{r}
+brca_samples <- brca_annot[-c(1,2), c("bcr_patient_barcode","margin_status")]
+
+brca_samples <- brca_samples %>%
+  mutate(
+    bcr_patient_barcode = toupper(gsub("-", "-", bcr_patient_barcode)),
+    margin_status = tolower(margin_status)
+  )
+
+missing <- setdiff(overlap, cptac_margin$bcr_patient_barcode)
+
+brca_samples %>%
+  filter(toupper(gsub("-", "-", bcr_patient_barcode)) %in% missing)
+```
+
+
+```{r}
+dir.create("results", showWarnings = FALSE)
+saveRDS(brca_fgsea_hmk_res, file = "results/brca_fgsea_hmk_res.RDS")
+saveRDS(brca_fgsea_rtme_res, file = "results/brca_fgsea_rtme_res.RDS")
+
+saveRDS(brca_DE_genes, file = "results/brca_DE_genes.RDS")
+overlapping_det_ids <- tibble::tribble(
+  ~gene_id,               ~gene_name,
+  "ENSG00000204936.10",   "CD177",
+  "ENSG00000263711.6",    "LINC02864",
+  "ENSG00000140015.20",   "KCNH5",
+  "ENSG00000234068.7",    "PAGE2",
+  "ENSG00000282651.2",    "IGHV5-10-1",
+  "ENSG00000092054.13",   "MYH7",
+  "ENSG00000211935.3",    "IGHV1-3",
+  "ENSG00000135447.17",   "PPP1R1A",
+  "ENSG00000276775.1",    "IGHV4-4",
+  "ENSG00000273540.4",    "AGBL1",
+  "ENSG00000164756.12",   "SLC30A8"
+)
+
+shared_brca_de <- brca_DE_genes %>%
+  dplyr::filter(gene_id %in% overlapping_det_ids$gene_id) %>%
+  dplyr::slice(match(overlapping_det_ids$gene_id, gene_id)) %>%
+  dplyr::select(1:8)
+saveRDS(shared_brca_de, file = "results/shared_brca_de.RDS")
+```

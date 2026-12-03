@@ -1,0 +1,133 @@
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+# Output helpers: emit only while knitting, so running the chunks
+# interactively ("Run All") leaves the console clean.
+knitting <- function() isTRUE(getOption("knitr.in.progress"))
+
+emit_table <- function(x, ...) {
+  if (knitting()) knitr::kable(x, ...) else invisible(x)
+}
+
+emit_text <- function(...) {
+  if (knitting()) cat(...) else invisible(NULL)
+}
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(knitr)
+```
+
+```{r}
+rppa_dir <- file.path("data", "rppa")
+
+annotation_path  <- file.path(rppa_dir, "TCGA_antibodies_descriptions.gencode.v36.tsv")
+manifest_path    <- file.path(rppa_dir, "manifest", "brca_rppa_manifest.tsv")
+matrix_path      <- file.path(rppa_dir, "brca_rppa_matrix.rds")
+sample_meta_path <- file.path(rppa_dir, "brca_rppa_sample_metadata.tsv")
+
+det_path <- file.path("results", "brca_DE_genes.RDS")
+```
+
+```{r load_annotation}
+rppa_annotation <- read_tsv(annotation_path, show_col_types = FALSE)
+
+emit_text(sprintf(
+  "Unique gene symbols targeted: %d\n",
+  n_distinct(rppa_annotation$gene_name)
+))
+```
+
+
+```{r load_dets}
+det_results <- readRDS(det_path)
+
+det_genes <- det_results %>%
+  filter(!is.na(gene_id), gene_id != "") %>%
+  distinct(gene_id, .keep_all = TRUE)
+
+emit_text(sprintf("DESeq2 DETs (padj < 0.05): %d unique genes\n", nrow(det_genes)))
+```
+
+## Overlap
+
+```{r overlap}
+# Match on Ensembl gene ID rather than gene symbol. Version suffixes
+# (e.g. ".13") are stripped so differing GENCODE releases still match.
+strip_ensembl_version <- function(x) sub("\\.\\d+$", "", x)
+
+rppa_det_overlap <- rppa_annotation %>%
+  select(AGID, peptide_target, gene_name, gene_id) %>%
+  mutate(ensembl_id = strip_ensembl_version(gene_id)) %>%
+  inner_join(
+    det_genes %>%
+      transmute(ensembl_id = strip_ensembl_version(gene_id),
+                gene_name_rna = gene_name, gene_id_rna = gene_id,
+                baseMean, log2FoldChange, pvalue, padj),
+    by = "ensembl_id"
+  ) %>%
+  relocate(ensembl_id, .before = gene_id) %>%
+  arrange(padj)
+
+n_overlap_genes <- n_distinct(rppa_det_overlap$ensembl_id)
+n_overlap_antibodies <- nrow(rppa_det_overlap)
+```
+
+### Overlapping antibodies with RNA-seq statistics
+
+```{r overlap_table}
+rppa_det_overlap %>%
+  transmute(
+    Gene = gene_name,
+    `Ensembl ID` = ensembl_id,
+    Antibody = peptide_target,
+    AGID = AGID,
+    log2FC = round(log2FoldChange, 3),
+    `RNA padj` = signif(padj, 3),
+    Direction = if_else(log2FoldChange > 0, "Up in margin-positive",
+                        "Down in margin-positive")
+  ) %>%
+  emit_table(caption = "RPPA antibodies whose target gene is a DESeq2 DET")
+```
+
+### Gene-level summary
+
+```{r gene_summary}
+rppa_det_overlap %>%
+  group_by(ensembl_id, gene_name) %>%
+  summarise(
+    n_antibodies = n(),
+    antibodies = paste(peptide_target, collapse = ", "),
+    log2FoldChange = first(log2FoldChange),
+    padj = first(padj),
+    .groups = "drop"
+  ) %>%
+  arrange(padj) %>%
+  mutate(
+    log2FoldChange = round(log2FoldChange, 3),
+    padj = signif(padj, 3)
+  ) %>%
+  emit_table(caption = "One row per overlapping gene, collapsing multiple antibodies")
+```
+
+### Directional breakdown
+```{r breakdowns}
+rppa_det_overlap %>%
+  distinct(ensembl_id, log2FoldChange) %>%
+  mutate(Direction = if_else(log2FoldChange > 0,
+                             "Up in margin-positive",
+                             "Down in margin-positive")) %>%
+  count(Direction, name = "n_genes") %>%
+  emit_table(caption = "Direction of RNA-level change among overlapping genes")
+```
+
+```{r export}
+overlap_out <- file.path("results", "rppa_det_overlap.csv")
+dir.create("results", showWarnings = FALSE)
+write_csv(rppa_det_overlap, overlap_out)
+emit_text(sprintf("Wrote to %s\n", nrow(rppa_det_overlap), overlap_out))
+```
+

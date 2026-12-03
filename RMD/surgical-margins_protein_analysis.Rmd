@@ -1,0 +1,224 @@
+---
+title: "Surgical Margins Lymph Stage RNA analysis"
+author: "Erika Li"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+  knitr::opts_knit$set(root.dir = '/Users/eli/Desktop/github/surgical-margins')
+```
+
+```{r}
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+BiocManager::install("TCGAbiolinks")
+library(TCGAbiolinks)
+library(dplyr)
+library(janitor)
+library(readr)
+library(edgeR)
+```
+
+
+```{r}
+query_protein<- GDCquery(project="TCGA-BRCA", data.category="Proteome Profiling", data.type="Protein Expression Quantification", experimental.strategy='Reverse Phase Protein Array')
+
+# GDCdownload(query_protein)
+brca_protein <- GDCprepare(query_protein)
+```
+
+```{r}
+# to get BRCA sample list 
+brca_annot <- read_csv("/Users/eli/Downloads/nationwidechildrens.org_clinical_patient_brca.csv") %>%
+  clean_names()
+# get list of samples in annotation file and remove them from analysis
+brca_clinical <- read_tsv("/Users/eli/Downloads/brca_annotations.txt")
+brca_annot <- subset(brca_annot, !(tolower(bcr_patient_uuid) %in% c(brca_clinical$entity_id)))
+brca_samples <- brca_annot[-c(1,2), c("bcr_patient_barcode", "margin_status")]
+# brca_samples <- brca_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+brca_samples$bcr_patient_barcode <- gsub("-", "_", brca_samples$bcr_patient_barcode)
+# select samples with positive/negative margin status and primary tumor only [01A]
+brca_samples_filtered <- brca_samples %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01A", sep = "_"))
+brca_samples_filtered <- brca_samples_filtered %>% filter(margin_status %in% c("Positive", "Negative"))
+brca_samples_filtered$primary_tumor_sample <- gsub("_","-",brca_samples_filtered$primary_tumor_sample)
+```
+
+```{r}
+brca_protein_clean <- brca_protein[,-c(1,2,3,4)]
+rownames(brca_protein_clean) <- brca_protein_clean$peptide_target
+brca_protein_clean$peptide_target <- NULL
+
+common_samples <- intersect(colnames(brca_protein_clean),brca_samples_filtered$primary_tumor_sample)
+brca_protein_clean_margins <- brca_protein_clean[,names(brca_protein_clean) %in% common_samples]
+
+brca_protein_clean_margins <- brca_protein_clean_margins[rowSums(is.na(brca_protein_clean_margins)) != ncol(brca_protein_clean_margins), ]
+brca_protein_clean_margins <- brca_protein_clean_margins[ , colSums(is.na(brca_protein_clean_margins)) == 0]
+```
+
+```{r}
+brca_mat <- as.matrix(brca_protein_clean_margins)
+brca_mat_norm <- normalizeQuantiles(brca_mat)
+brca_meta <- brca_samples_filtered[
+  match(colnames(brca_mat_norm), brca_samples_filtered$primary_tumor_sample), 
+]
+group <- factor(brca_meta$margin_status)   # "Positive" / "Negative"
+brca_design <- model.matrix(~0 + group)
+colnames(brca_design) <- levels(group)     
+
+brca_fit  <- lmFit(brca_mat_norm, brca_design)
+
+brca_contrast_mat <- makeContrasts(
+  PosVsNeg = Positive - Negative,
+  levels = brca_design
+)
+
+brca_fit2 <- contrasts.fit(brca_fit, brca_contrast_mat)
+brca_fit2 <- eBayes(brca_fit2)                  
+
+brca_results <- topTable(
+  brca_fit2,
+  coef      = "PosVsNeg",
+  number     = Inf,          # all proteins
+  adjust.method = "BH",      # Benjamini-Hochberg FDR
+  sort.by    = "P"
+)
+```
+
+HNSC
+
+```{r}
+hnsc_query_protein<- GDCquery(project="TCGA-HNSC", data.category="Proteome Profiling", data.type="Protein Expression Quantification", experimental.strategy='Reverse Phase Protein Array')
+
+# GDCdownload(hnsc_query_protein)
+hnsc_protein <- GDCprepare(hnsc_query_protein)
+```
+
+```{r}
+# to get HNSC sample list 
+hnsc_annot <- read_csv("/Users/eli/Downloads/nationwidechildrens.org_clinical_patient_hnsc.csv") %>%
+  clean_names()
+# get list of samples in annotation file and remove them from analysis
+hnsc_clinical <- read_tsv("/Users/eli/Downloads/hnsc_annotations.txt")
+hnsc_annot <- subset(hnsc_annot, !(tolower(bcr_patient_uuid) %in% c(hnsc_clinical$entity_id)))
+hnsc_samples <- hnsc_annot[-c(1,2), c("bcr_patient_barcode", "margin_status")]
+# hnsc_samples <- hnsc_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+hnsc_samples$bcr_patient_barcode <- gsub("-", "_", hnsc_samples$bcr_patient_barcode)
+# select samples with positive/negative margin status and primary tumor only [01A]
+hnsc_samples_filtered <- hnsc_samples %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01A", sep = "_"))
+hnsc_samples_filtered <- hnsc_samples_filtered %>% filter(margin_status %in% c("Positive", "Negative"))
+hnsc_samples_filtered$primary_tumor_sample <- gsub("_","-",hnsc_samples_filtered$primary_tumor_sample)
+```
+
+```{r}
+hnsc_protein_clean <- hnsc_protein[,-c(1,2,3,4)]
+hnsc_protein_clean <- hnsc_protein_clean[complete.cases(hnsc_protein_clean), ]
+rownames(hnsc_protein_clean) <- hnsc_protein_clean$peptide_target
+hnsc_protein_clean$peptide_target <- NULL
+
+common_samples <- intersect(colnames(hnsc_protein_clean),hnsc_samples_filtered$primary_tumor_sample)
+hnsc_protein_clean_margins <- hnsc_protein_clean[,names(hnsc_protein_clean) %in% common_samples]
+```
+
+```{r}
+hnsc_mat <- as.matrix(hnsc_protein_clean_margins)
+hnsc_mat_norm <- normalizeQuantiles(hnsc_mat)
+hnsc_meta <- hnsc_samples_filtered[
+  match(colnames(hnsc_mat_norm), hnsc_samples_filtered$primary_tumor_sample), 
+]
+group <- factor(hnsc_meta$margin_status)   # "Positive" / "Negative"
+hnsc_design <- model.matrix(~0 + group)
+colnames(hnsc_design) <- levels(group)     
+
+hnsc_fit  <- lmFit(hnsc_mat_norm, hnsc_design)
+
+hnsc_contrast_mat <- makeContrasts(
+  PosVsNeg = Positive - Negative,
+  levels = hnsc_design
+)
+
+hnsc_fit2 <- contrasts.fit(hnsc_fit, hnsc_contrast_mat)
+hnsc_fit2 <- eBayes(hnsc_fit2)                  
+
+hnsc_results <- topTable(
+  hnsc_fit2,
+  coef      = "PosVsNeg",
+  number     = Inf,          # all proteins
+  adjust.method = "BH",      # Benjamini-Hochberg FDR
+  sort.by    = "P"
+)
+```
+
+SARC
+
+```{r}
+sarc_query_protein<- GDCquery(project="TCGA-SARC", data.category="Proteome Profiling", data.type="Protein Expression Quantification", experimental.strategy='Reverse Phase Protein Array')
+
+GDCdownload(sarc_query_protein)
+sarc_protein <- GDCprepare(sarc_query_protein)
+```
+
+```{r}
+# to get SARC sample list 
+sarc_annot <- read_csv("/Users/eli/Downloads/nationwidechildrens.org_clinical_patient_sarc.csv") %>%
+  clean_names()
+# get list of samples in annotation file and remove them from analysis
+sarc_clinical <- read_tsv("/Users/eli/Downloads/sarc_annotations.txt")
+sarc_annot <- subset(sarc_annot, !(tolower(bcr_patient_uuid) %in% c(sarc_clinical$entity_id)))
+sarc_samples <- sarc_annot[-c(1,2), c("bcr_patient_barcode", "margin_status")]
+# sarc_samples <- sarc_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+sarc_samples$bcr_patient_barcode <- gsub("-", "_", sarc_samples$bcr_patient_barcode)
+# select samples with positive/negative margin status and primary tumor only [01A]
+sarc_samples_filtered <- sarc_samples %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01A", sep = "_"))
+sarc_samples_filtered <- sarc_samples_filtered %>% filter(margin_status %in% c("Positive", "Negative"))
+sarc_samples_filtered$primary_tumor_sample <- gsub("_","-",sarc_samples_filtered$primary_tumor_sample)
+```
+
+```{r}
+sarc_protein_clean <- sarc_protein[,-c(1,2,3,4)]
+sarc_protein_clean <- as.data.frame(sarc_protein_clean[complete.cases(sarc_protein_clean), ])
+rownames(sarc_protein_clean) <- sarc_protein_clean$peptide_target
+sarc_protein_clean$peptide_target <- NULL
+
+common_samples <- intersect(colnames(sarc_protein_clean),sarc_samples_filtered$primary_tumor_sample)
+sarc_protein_clean_margins <- sarc_protein_clean[,names(sarc_protein_clean) %in% common_samples]
+```
+
+```{r}
+sarc_mat <- as.matrix(sarc_protein_clean_margins)
+sarc_mat_norm <- normalizeQuantiles(sarc_mat)
+sarc_meta <- sarc_samples_filtered[
+  match(colnames(sarc_mat_norm), sarc_samples_filtered$primary_tumor_sample), 
+]
+group <- factor(sarc_meta$margin_status)   # "Positive" / "Negative"
+sarc_design <- model.matrix(~0 + group)
+colnames(sarc_design) <- levels(group)     
+
+sarc_fit  <- lmFit(sarc_mat_norm, sarc_design)
+
+sarc_contrast_mat <- makeContrasts(
+  PosVsNeg = Positive - Negative,
+  levels = sarc_design
+)
+
+sarc_fit2 <- contrasts.fit(sarc_fit, sarc_contrast_mat)
+sarc_fit2 <- eBayes(sarc_fit2)                  
+
+sarc_results <- topTable(
+  sarc_fit2,
+  coef      = "PosVsNeg",
+  number     = Inf,          # all proteins
+  adjust.method = "BH",      # Benjamini-Hochberg FDR
+  sort.by    = "P"
+)
+```
+
+```{r}
+brca_protein_annot <- read_csv("/Users/eli/Downloads/PDC_study_clinical_data_04232026_142434/PDC_study_clinical_04232026_142434.csv") %>%
+  clean_names()
+brca_protein_annot <- brca_protein_annot[, "case_submitter_id"]
+
+brca_protein_annot$case_submitter_id <- gsub("-","_",brca_protein_annot$case_submitter_id)
+brca_proteomic_marg_status <- merge(brca_protein_annot, brca_samples_filtered,by.x = "case_submitter_id",by.y="bcr_patient_barcode")
+```
+

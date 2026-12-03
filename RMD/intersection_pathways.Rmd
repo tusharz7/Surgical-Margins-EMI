@@ -1,0 +1,41 @@
+```{r}
+hnsc_marg_pathways <- read_csv(file ="hnsc_marg_hmk_sig_pathways.csv")
+hnsc_stage_pathways <- read_csv(file="hnsc_stage_hmk_sig_pathways.csv")
+hnsc_lymph_pathways <- read_csv(file="hnsc_lymph_hmk_sig_pathways.csv")
+
+# all three
+intersect(hnsc_lymph_pathways$pathway,intersect(hnsc_marg_pathways$pathway, hnsc_stage_pathways$pathway))
+
+# marg and stage
+intersect(hnsc_marg_pathways$pathway, hnsc_stage_pathways$pathway)
+
+# marg and lymph
+intersect(hnsc_marg_pathways$pathway, hnsc_lymph_pathways$pathway)
+
+# stage and lymph
+intersect(hnsc_stage_pathways$pathway, hnsc_lymph_pathways$pathway)
+```
+
+```{r}
+brca_marg_pathways <- read_csv(file ="brca_marg_hmk_sig_pathways.csv")
+brca_stage_pathways <- read_csv(file="brca_stage_hmk_sig_pathways.csv")
+brca_lymph_pathways <- read_csv(file="brca_lymph_hmk_sig_pathways.csv")
+
+# all three
+intersect(brca_lymph_pathways$pathway,intersect(brca_marg_pathways$pathway, brca_stage_pathways$pathway))
+
+# marg and stage
+intersect(brca_marg_pathways$pathway, brca_stage_pathways$pathway)
+
+# marg and lymph
+intersect(brca_marg_pathways$pathway, brca_lymph_pathways$pathway)
+
+# stage and lymph
+intersect(brca_stage_pathways$pathway, brca_lymph_pathways$pathway)
+```
+```{r}
+intersect(brca_marg_pathways$pathway, hnsc_marg_pathways$pathway)
+intersect(brca_lymph_pathways$pathway, hnsc_lymph_pathways$pathway)
+intersect(brca_stage_pathways$pathway, hnsc_stage_pathways$pathway)
+```
+

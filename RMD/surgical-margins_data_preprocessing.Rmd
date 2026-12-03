@@ -1,0 +1,343 @@
+---
+title: "Surgical Margins ML Data Preprocessing"
+author: "Erika Li"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r packages, include=FALSE}
+if (!requireNamespace("devtools", quietly = TRUE)) {
+  install.packages(c("devtools", "curl"))
+}
+
+library(devtools)
+# Installing packages inside an Rmd is fragile, but keeping your original intent.
+devtools::install_github("ebecht/MCPcounter", ref = "master", subdir = "Source")
+devtools::install_github("eitm-org/easydars", force = TRUE)
+
+library(easydars)
+library(dplyr)
+library(DESeq2)
+library(GSVA)
+library(fgsea)
+library(survminer)
+library(survival)
+library(readr)
+library(tibble)
+library(janitor)
+library(tidyverse)
+library(here)
+```
+
+## Data Load
+
+```{r load-data}
+brca_count_data <- readRDS(file = "../clean_data/brca_count_data.RDS")
+hnsc_count_data <- readRDS(file = "../clean_data/hnsc_count_data.RDS")
+sarc_count_data <- readRDS(file = "../clean_data/sarc_count_data.RDS")
+
+brca_samples_match <- readRDS(file = "../clean_data/brca_samples_match.RDS")
+hnsc_samples_match <- readRDS(file = "../clean_data/hnsc_samples_match.RDS")
+sarc_samples_match <- readRDS(file = "../clean_data/sarc_samples_match.RDS")
+
+brca_DE_genes <- readRDS(file = "../results/brca_DE_genes.RDS")
+hnsc_DE_genes <- readRDS(file = "../results/hnsc_DE_genes.RDS")
+sarc_DE_genes <- readRDS(file = "../results/sarc_DE_genes.RDS")
+
+brca_DEs <- readRDS(file = "../results/brca_DEs.RDS")
+hnsc_DEs <- readRDS(file = "../results/hnsc_DEs.RDS")
+sarc_DEs <- readRDS(file = "../results/sarc_DEs.RDS")
+
+shared_brca_de <- readRDS(file = "../results/shared_brca_de.RDS")
+
+brca_annot <- readRDS(file = "../clean_data/brca_annot.RDS")
+hnsc_annot <- readRDS(file = "../clean_data/hnsc_annot.RDS")
+sarc_annot <- readRDS(file = "../clean_data/sarc_annot.RDS")
+
+
+brca_fgsea_hmk <- readRDS(file = "../results/brca_fgsea_hmk.RDS")
+brca_fgsea_rtme <- readRDS(file = "../results/brca_fgsea_rtme.RDS")
+hnsc_fgsea_hmk <- readRDS(file = "../results/hnsc_fgsea_hmk.RDS")
+hnsc_fgsea_rtme <- readRDS(file = "../results/hnsc_fgsea_rtme.RDS")
+sarc_fgsea_hmk <- readRDS(file = "../results/sarc_fgsea_hmk.RDS")
+sarc_fgsea_rtme <- readRDS(file = "../results/sarc_fgsea_rtme.RDS")
+```
+
+## Helper functions
+
+```{r helpers}
+merge.all <- function(x, ..., by = "row.names") {
+  L <- list(...)
+  for (i in seq_along(L)) {
+    x <- merge(x, L[[i]], by = by)
+    rownames(x) <- x$Row.names
+    x$Row.names <- NULL
+  }
+  x
+}
+
+add_pathway_scores <- function(expr_matrix, pathway_dfs, cancer_types, padj_cutoff = 0.05) {
+  if (is.data.frame(expr_matrix)) expr_matrix <- as.matrix(expr_matrix)
+
+  rn <- rownames(expr_matrix)
+  cn <- colnames(expr_matrix)
+  mode(expr_matrix) <- "numeric"
+  rownames(expr_matrix) <- rn
+  colnames(expr_matrix) <- cn
+
+  if (is.null(rownames(expr_matrix))) stop("expr_matrix must have rownames (gene names)")
+
+  all_pathways <- list()
+  for (cancer in cancer_types) {
+    for (db in c("hallmark", "reactome")) {
+      sig <- pathway_dfs[[paste0(cancer, "_", db)]]
+      sig <- sig[sig$padj < padj_cutoff, ]
+      for (i in seq_len(nrow(sig))) {
+        key <- paste(cancer, db, sig$pathway[i], sep = "_")
+        all_pathways[[key]] <- sig$leadingEdge[[i]]
+      }
+    }
+  }
+
+  pathway_scores <- gsva(ssgseaParam(expr_matrix, all_pathways), verbose = FALSE)
+
+  common <- intersect(colnames(expr_matrix), colnames(pathway_scores))
+
+  out <- cbind(
+    as.data.frame(t(expr_matrix))[common, , drop = FALSE],
+    as.data.frame(t(pathway_scores))[common, , drop = FALSE]
+  )
+  out
+}
+
+strip_tissue_code <- function(x) sub("_[A-Za-z0-9]{3}$", "", x)
+
+attach_labels <- function(df, annot_df) {
+  df$bcr_patient_barcode <- strip_tissue_code(rownames(df))
+  df %>%
+    left_join(annot_df, by = "bcr_patient_barcode") %>%
+    dplyr::select(-any_of(c("bcr_patient_barcode", "primary_tumor_sample")))
+}
+
+export_norm_counts <- function(dds, gene_ids, samples_match) {
+  norm <- counts(dds, normalized = TRUE)
+  norm_sub <- as.data.frame(t(norm[rownames(norm) %in% gene_ids, , drop = FALSE]))
+  norm_sub$primary_tumor_sample <- rownames(norm_sub)
+  left_join(norm_sub, samples_match, by = "primary_tumor_sample")
+}
+```
+
+## Merged DE gene data (DE in ≥ 1 cancer type)
+
+```{r de_merged}
+all_DE <- unique(c(brca_DE_genes$gene_name, hnsc_DE_genes$gene_name, sarc_DE_genes$gene_name))
+
+de_merged_data <- merge.all(brca_count_data, hnsc_count_data, sarc_count_data) %>%
+  dplyr::select(-matches("^gene_id(\\.x|\\.y)?$")) %>%
+  filter(gene_name %in% all_DE) %>%
+  { rownames(.) <- make.unique(.$gene_name); . } %>%
+  dplyr::select(-matches("^gene_name(\\.x|\\.y)?$"), -gene_name)
+```
+
+## ssGSEA pathway scores - all three cancer types combined
+
+```{r pathway_scores_combined}
+pathway_dfs <- list(
+  BRCA_hallmark = brca_fgsea_hmk,  BRCA_reactome = brca_fgsea_rtme,
+  HNSC_hallmark = hnsc_fgsea_hmk,  HNSC_reactome = hnsc_fgsea_rtme,
+  SARC_hallmark = sarc_fgsea_hmk,  SARC_reactome = sarc_fgsea_rtme
+)
+
+combined_data <- add_pathway_scores(de_merged_data, pathway_dfs, c("BRCA", "HNSC", "SARC"))
+```
+
+## Attach labels and export
+
+```{r attach_and_export}
+annot <- bind_rows(brca_samples_match, hnsc_samples_match, sarc_samples_match) %>%
+  distinct(bcr_patient_barcode, .keep_all = TRUE)
+
+combined_data <- attach_labels(combined_data, annot)
+
+if (!dir.exists("../training_data")) {
+  dir.create("../training_data", recursive = TRUE)
+}
+
+# Write the full DE + pathway feature matrix with labels
+write_csv(combined_data, here("training_data", "NEW_all_DE_combined_data.csv"))
+
+# DE genes only — all cancers
+de_merged_export <- attach_labels(as.data.frame(t(de_merged_data)), annot)
+write_csv(de_merged_export, here("training_data", "NEW_all_DE_genes_only.csv"))
+
+# Shared DE genes only — genes significant in all 3 cancer types
+shared_de_data <- dplyr::select(
+  de_merged_export,
+  any_of(c(shared_brca_de$gene_name, "margin_status"))
+)
+write_csv(shared_de_data, here("training_data", "NEW_shared_DE_combined_data.csv"))
+```
+
+## Per-cancer DE genes + pathway scores
+
+```{r per_cancer_pathway_scores}
+make_cancer_combined <- function(count_data, de_names, fgsea_hmk, fgsea_rtme,
+                                 samples_match, cancer_label) {
+  de_sub <- count_data[count_data$gene_name %in% de_names, ]
+  rownames(de_sub) <- make.unique(de_sub$gene_name)
+  de_sub <- dplyr::select(de_sub, -any_of(c("gene_name", "gene_id")))
+
+  pathways <- setNames(
+    list(fgsea_hmk, fgsea_rtme),
+    paste(cancer_label, c("hallmark", "reactome"), sep = "_")
+  )
+
+  result <- add_pathway_scores(de_sub, pathways, cancer_label)
+  attach_labels(result, samples_match)
+}
+
+brca_combined_data <- make_cancer_combined(
+  brca_count_data, brca_DE_genes$gene_name,
+  brca_fgsea_hmk, brca_fgsea_rtme, brca_samples_match, "BRCA"
+)
+write_csv(brca_combined_data, here("training_data", "NEW_BRCA_combined_pathway_data.csv"))
+
+hnsc_combined_data <- make_cancer_combined(
+  hnsc_count_data, hnsc_DE_genes$gene_name,
+  hnsc_fgsea_hmk, hnsc_fgsea_rtme, hnsc_samples_match, "HNSC"
+)
+write_csv(hnsc_combined_data, here("training_data", "NEW_HNSC_combined_pathway_data.csv"))
+
+sarc_combined_data <- make_cancer_combined(
+  sarc_count_data, sarc_DE_genes$gene_name,
+  sarc_fgsea_hmk, sarc_fgsea_rtme, sarc_samples_match, "SARC"
+)
+write_csv(sarc_combined_data, here("training_data", "NEW_SARC_combined_pathway_data.csv"))
+```
+
+## DESeq2 normalised counts per cancer type
+
+```{r norm_counts}
+brca_norm_de <- export_norm_counts(brca_DEs, brca_DE_genes$gene_id, brca_samples_match)
+write_csv(brca_norm_de, here("training_data", "NORM_brca_de.csv"))
+
+hnsc_norm_de <- export_norm_counts(hnsc_DEs, hnsc_DE_genes$gene_id, hnsc_samples_match)
+write_csv(hnsc_norm_de, here("training_data", "NORM_hnsc_de.csv"))
+
+sarc_norm_de <- export_norm_counts(sarc_DEs, sarc_DE_genes$gene_id, sarc_samples_match)
+write_csv(sarc_norm_de, here("training_data", "NORM_sarc_de.csv"))
+```
+
+## BRCA normalized counts with clinical staging variables (Vicente paper)
+
+```{r brca_clinical}
+recode_ajcc <- function(df) {
+  recode_col <- function(x, map, na_vals) {
+    out <- rep("NA", length(x))
+    for (label in names(map)) out[x %in% map[[label]]] <- label
+    out[x %in% na_vals] <- "Not available"
+    out
+  }
+
+  df %>% mutate(
+    ajcc_tumor_pathologic_pt = recode_col(
+      ajcc_tumor_pathologic_pt,
+      list(T1 = c("T1","T1a","T1b","T1c","T1d"),
+           T2 = c("T2","T2a","T2b","T2c","T2d"),
+           T3 = c("T3","T3a","T3b","T3c","T3d"),
+           T4 = c("T4","T4a","T4b","T4c","T4d")),
+      "TX"
+    ),
+    ajcc_nodes_pathologic_pn = recode_col(
+      ajcc_nodes_pathologic_pn,
+      list(N0 = c("N0","N0 (i-)","N0 (i+)","N0 (mol+)"),
+           N1 = c("N1","N1a","N1b","N1c","N1d","N1mi"),
+           N2 = c("N2","N2a","N2b","N2c","N2d"),
+           N3 = c("N3","N3a","N3b","N3c","N3d")),
+      "NX"
+    ),
+    ajcc_metastasis_pathologic_pm = recode_col(
+      ajcc_metastasis_pathologic_pm,
+      list(M0 = c("cM0 (i+)","M0"), M1 = "M1"),
+      "MX"
+    ),
+    ajcc_pathologic_tumor_stage = recode_col(
+      ajcc_pathologic_tumor_stage,
+      list("Stage I"   = c("Stage I","Stage IA","Stage IB"),
+           "Stage II"  = c("Stage II","Stage IIA","Stage IIB"),
+           "Stage III" = c("Stage III","Stage IIIA","Stage IIIB","Stage IIIC"),
+           "Stage IV"  = "Stage IV"),
+      c("Stage X","[Discrepancy]","[Not Available]")
+    ),
+    surgical_procedure_first = ifelse(
+      surgical_procedure_first == "[Not Available]", "Not Available", surgical_procedure_first
+    )
+  )
+}
+
+test_filtered <- brca_annot[-c(1, 2), c(
+  "bcr_patient_barcode", "margin_status",
+  "ajcc_tumor_pathologic_pt", "ajcc_metastasis_pathologic_pm",
+  "ajcc_nodes_pathologic_pn", "ajcc_pathologic_tumor_stage",
+  "surgical_procedure_first"
+)] %>%
+  mutate(
+    bcr_patient_barcode = gsub("-", "_", tolower(bcr_patient_barcode)),
+    margin_status       = tolower(margin_status)
+  ) %>%
+  filter(margin_status %in% c("positive", "negative")) %>%
+  mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_")) %>%
+  recode_ajcc()
+
+test_brca_norm_de <- export_norm_counts(brca_DEs, brca_DE_genes$gene_id, test_filtered)
+write_csv(test_brca_norm_de, here("training_data", "TEST_BRCA_CLIN.csv"))
+```
+
+## Combined data with lymph, stage, margin information  
+```{r}
+final_df <- add_pathway_scores(de_merged_data, pathway_dfs, c("BRCA", "HNSC", "SARC"))
+rownames(final_df) <- sub("_01a$", "", rownames(final_df))
+rownames(final_df) <- toupper(rownames(final_df))
+rownames(final_df) <- gsub("_", "-", rownames(final_df))
+
+keep_cols <- c("bcr_patient_barcode","margin_status","primary_tumor_sample","ajcc_tumor_pathologic_pt","ajcc_nodes_pathologic_pn")
+
+sub_brca_annot <- brca_annot[-(1:2),colnames(brca_annot) %in% keep_cols] 
+sub_hnsc_annot <- hnsc_annot[-(1:2),colnames(hnsc_annot) %in% keep_cols] 
+sub_sarc_annot <- sarc_annot[-(1:2),colnames(sarc_annot) %in% keep_cols] 
+
+
+# add cancer_type 
+annot <- bind_rows(
+  mutate(sub_brca_annot, cancer_type = "BRCA"),
+  mutate(sub_hnsc_annot, cancer_type = "HNSC"),
+  mutate(sub_sarc_annot, cancer_type = "SARC")
+)
+
+final_df <- attach_labels(final_df, annot)
+
+final_df <- final_df %>%
+  mutate(
+    tumor_status = case_when(
+      ajcc_tumor_pathologic_pt %in% c("TX", "[Not Available]") ~ NA_character_,
+      ajcc_tumor_pathologic_pt %in% c("T1","T1a","T1b","T1c","T2","T2a","T2b") ~ "low_grade",
+      TRUE ~ "high_grade"
+    ),
+    lymph_status = case_when(
+      ajcc_nodes_pathologic_pn %in% c("NX","[Not Available]") ~ NA_character_,
+      ajcc_nodes_pathologic_pn %in% c("N0","N0 (i-)","N0 (i+)","N0 (mol+)") ~ "low_lymph",
+      TRUE ~ "high_lymph"
+    )
+  )
+
+# move sample IDs into a column called sample_id 
+final_df <- final_df %>%
+  rownames_to_column("sample_id")
+
+write.csv(final_df, "../training_data/lymph_stage_combined_data.csv", row.names = FALSE)
+```
+

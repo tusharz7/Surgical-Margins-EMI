@@ -1,0 +1,403 @@
+---
+title: "Surgical Margins Lymph Stage RNA Analysis"
+author: "Erika Li"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r packages, include=FALSE}
+if (!require(devtools))
+  install.packages(c("devtools", "curl"))
+library(devtools)
+
+devtools::install_github("ebecht/MCPcounter", ref = "master", subdir = "Source")
+devtools::install_github("eitm-org/easydars", force = TRUE)
+
+library(easydars)
+library(DESeq2)
+library(EnhancedVolcano)
+library(dplyr)
+library(pheatmap)
+library(janitor)
+library(tidyverse)
+library(purrr)
+library(fgsea)
+library(readr)
+library(knitr)
+library(GSVA)
+library(survminer)
+library(survival)
+library(here)
+```
+
+STAR counts from UCSC Xena for TCGA-BRCA and TCGA-HNSC samples. Only primary tumors (-01A) are included, stratified by lymph node stage (low vs. high).
+
+## Data Loading
+
+```{r gene_names, include=FALSE}
+# read gene and transcript annotations from GENCODE v36
+gencode_map <- read.table(here("data", "gencode.v36.annotation.gtf.gene.probemap"), header = TRUE) %>%
+  clean_names()
+```
+
+```{r counts_input, include=FALSE}
+# read BRCA counts and reverse log2 normalization to raw counts
+brca_count_df <- read.table(here("data", "TCGA-BRCA.star_counts.tsv"), header = TRUE) %>%
+  clean_names()
+colnames(brca_count_df)[1] <- "gencode_id"
+brca_count_df_raw <- subset(brca_count_df, select = -c(gencode_id))
+brca_count_df_raw <- data.frame(lapply(brca_count_df_raw, function(x) round((2^x) - 1)))
+brca_count_df_raw <- cbind(brca_count_df$gencode_id, brca_count_df_raw)
+
+# read HNSC counts
+hnsc_count_df <- read.table(here("data", "TCGA-HNSC.star_counts.tsv"), header = TRUE) %>%
+  clean_names()
+colnames(hnsc_count_df)[1] <- "gencode_id"
+hnsc_count_df_raw <- subset(hnsc_count_df, select = -c(gencode_id))
+hnsc_count_df_raw <- data.frame(lapply(hnsc_count_df_raw, function(x) round((2^x) - 1)))
+hnsc_count_df_raw <- cbind(hnsc_count_df$gencode_id, hnsc_count_df_raw)
+```
+
+```{r sample_info, include=FALSE}
+# --- BRCA sample metadata ---
+brca_annot <- read_csv(here("data", "nationwidechildrens.org_clinical_patient_brca.csv")) %>%
+  clean_names()
+brca_clinical <- read_tsv(here("data", "brca_annotations.txt"))
+# remove flagged samples
+brca_annot <- subset(brca_annot, !(tolower(bcr_patient_uuid) %in% brca_clinical$entity_id))
+
+brca_samples <- brca_annot[-c(1, 2), c("bcr_patient_barcode", "ajcc_nodes_pathologic_pn")]
+brca_samples <- brca_samples %>%
+  mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+brca_samples$bcr_patient_barcode <- gsub("-", "_", brca_samples$bcr_patient_barcode)
+brca_samples_filtered <- brca_samples %>%
+  mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+
+# N0 variants → low_lymph; all others → high_lymph; exclude N3/NX
+N0_brca <- c("N0", "N0 (i-)", "N0 (i+)", "N0 (mol+)")
+brca_samples_filtered$lymph_status <- ifelse(
+  brca_samples_filtered$ajcc_nodes_pathologic_pn %in% N0_brca, "low_lymph", "high_lymph"
+)
+brca_samples_filtered <- filter(
+  brca_samples_filtered,
+  !(ajcc_nodes_pathologic_pn %in% c("N3", "N3a", "N3b", "N3c", "NX"))
+)
+
+# --- HNSC sample metadata ---
+hnsc_annot <- read_csv(here("data", "nationwidechildrens.org_clinical_patient_hnsc.csv")) %>%
+  clean_names()
+hnsc_clinical <- read_tsv(here("data", "hnsc_annotations.txt"))
+hnsc_annot <- subset(hnsc_annot, !(tolower(bcr_patient_uuid) %in% hnsc_clinical$entity_id))
+
+hnsc_samples <- hnsc_annot[-c(1, 2), c("bcr_patient_barcode", "ajcc_nodes_pathologic_pn")]
+hnsc_samples <- hnsc_samples %>%
+  mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+hnsc_samples$bcr_patient_barcode <- gsub("-", "_", hnsc_samples$bcr_patient_barcode)
+hnsc_samples_filtered <- hnsc_samples %>%
+  mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+
+hnsc_samples_filtered$lymph_status <- ifelse(
+  hnsc_samples_filtered$ajcc_nodes_pathologic_pn == "N0", "low_lymph", "high_lymph"
+)
+hnsc_samples_filtered <- filter(
+  hnsc_samples_filtered,
+  !(ajcc_nodes_pathologic_pn %in% c("NX", "[Not Available]"))
+)
+```
+
+## Differential Expression Analysis
+
+### BRCA
+
+```{r brca_deseq2, echo=FALSE}
+brca_count_data <- brca_count_df_raw[, names(brca_count_df_raw) %in% brca_samples_filtered$primary_tumor_sample]
+
+if (!dir.exists("../clean_data")) dir.create("../clean_data")
+saveRDS(brca_count_data, file = "../clean_data/brca_lymph_count_data.RDS")
+
+brca_sample_order <- sort(colnames(brca_count_data))
+brca_count_data  <- brca_count_data[, brca_sample_order]
+brca_count_data  <- cbind(brca_count_df$gencode_id, brca_count_data)
+colnames(brca_count_data)[1] <- "gene_id"
+brca_count_data$gene_name <- gencode_map$gene[match(brca_count_data$gene_id, gencode_map$id)]
+
+brca_samples_match <- brca_samples_filtered %>% filter(primary_tumor_sample %in% brca_sample_order)
+saveRDS(brca_samples_match, file = "../clean_data/brca_lymph_samples_match.RDS")
+
+brca_count_mat <- brca_count_data %>%
+  column_to_rownames(var = "gene_id") %>%
+  dplyr::select(-gene_name) %>%
+  clean_names()
+
+brca_dds <- DESeqDataSetFromMatrix(
+  countData = brca_count_mat,
+  colData   = brca_samples_match,
+  design    = ~lymph_status
+)
+brca_DEs <- DESeq(brca_dds)
+
+if (!dir.exists("../results")) dir.create("../results")
+saveRDS(brca_DEs, file = "../results/brca_lymph_DEs.RDS")
+
+resultsNames(brca_DEs)
+brca_res <- results(brca_DEs,
+  pAdjustMethod     = "BH",
+  contrast          = c("lymph_status", "high_lymph", "low_lymph"),
+  # positive LFC = up in high lymph, negative LFC = up in low lymph
+  alpha             = 0.05,
+  independentFiltering = TRUE
+)
+```
+
+```{r brca_pca, echo=FALSE}
+brca_pca <- DE_pca(dds = brca_DEs, xvar = "lymph_status")
+print(brca_pca)
+
+if (!dir.exists("../results/figures")) dir.create("../results/figures")
+ggsave("../results/figures/brca_lymph_pca.png", plot = brca_pca)
+```
+
+```{r brca_volcano_plot, fig.height=7, fig.width=7, echo=FALSE}
+brca_volcanoplot <- DE_table_volcano(
+  count_df           = brca_count_data,
+  dds                = brca_DEs,
+  res                = brca_res,
+  shrinkage_method   = "ashr",
+  xvar               = "lymph_status",
+  name_of_comparison = "lymph_status_low_lymph_vs_high_lymph",
+  first_group        = "N0",
+  second_group       = "N1a-N2b"
+)
+ggsave("../results/figures/brca_lymph_volcano.png", plot = brca_volcanoplot$volcano_plot)
+
+print(brca_volcanoplot$volcano_plot)
+print(brca_volcanoplot$top_50)
+
+saveRDS(brca_volcanoplot, file = "../clean_data/brca_volcanoplot_lymph.RDS")
+
+brca_DE_genes <- brca_volcanoplot$de_genes
+saveRDS(brca_DE_genes, file = "../results/brca_lymph_DE_genes.RDS")
+write.csv(brca_DE_genes[, "gene_name"], "../training_data/de_genes_brca_lymph.csv", row.names = FALSE)
+```
+
+### BRCA FGSEA
+
+```{r ranking_brca, echo=FALSE}
+brca_fc       <- brca_volcanoplot$res_shrink$log2FoldChange
+brca_p_val    <- brca_volcanoplot$res_shrink$pvalue
+brca_rownames <- brca_volcanoplot$res_shrink$gene_name
+
+brca_rankings <- prepare_rankings(log2foldchange = brca_fc, pvalues = brca_p_val, row_names = brca_rownames)
+brca_genes    <- toupper(brca_count_data$gene_name)
+
+hallmark_gmt_file <- here("data", "h.all.v2024.1.Hs.symbols.gmt")
+reactome_gmt_file <- here("data", "c2.cp.reactome.v2024.1.Hs.symbols.gmt")
+
+# hallmark pathways
+brca_hmk_pathways <- prepare_gmt(hallmark_gmt_file, brca_genes)
+brca_fgsea_hmk    <- fgsea(pathways = brca_hmk_pathways, stats = brca_rankings, scoreType = "std")
+saveRDS(brca_fgsea_hmk, file = "../results/brca_lymph_fgsea_hmk.RDS")
+
+top_hmk_pathways <- brca_fgsea_hmk[head(order(pval), n = 20)][order(NES), pathway]
+brca_hmk_plot    <- plotGseaTable(brca_hmk_pathways[top_hmk_pathways], brca_rankings, brca_fgsea_hmk)
+ggsave(filename = "../results/figures/brca_lymph_hmk_plot.png", brca_hmk_plot)
+print(brca_hmk_plot)
+
+# reactome pathways
+brca_rtme_pathways <- prepare_gmt(reactome_gmt_file, brca_genes)
+brca_fgsea_rtme    <- fgsea(pathways = brca_rtme_pathways, stats = brca_rankings, scoreType = "std")
+saveRDS(brca_fgsea_rtme, file = "../results/brca_lymph_fgsea_rtme.RDS")
+
+top_rtme_pathways <- brca_fgsea_rtme[head(order(pval), n = 20)][order(NES), pathway]
+brca_rtme_plot    <- plotGseaTable(brca_rtme_pathways[top_rtme_pathways], brca_rankings, brca_fgsea_rtme)
+ggsave(filename = "../results/figures/brca_lymph_rtme_plot.png", brca_rtme_plot)
+print(brca_rtme_plot)
+```
+
+We see an upregulation of estrogen response-related pathways in the higher lymph stage group, driven by genes such as KRT13 (keratin 13), which promotes cancer growth and metastasis through the KRT13/PG/c-Myc pathway.
+
+### HNSC
+
+```{r hnsc_deseq2, echo=FALSE}
+hnsc_count_data <- hnsc_count_df_raw[, names(hnsc_count_df_raw) %in% hnsc_samples_filtered$primary_tumor_sample]
+saveRDS(hnsc_count_data, file = "../clean_data/hnsc_lymph_count_data.RDS")
+
+hnsc_sample_order <- sort(colnames(hnsc_count_data))
+hnsc_count_data  <- hnsc_count_data[, hnsc_sample_order]
+hnsc_count_data  <- cbind(hnsc_count_df$gencode_id, hnsc_count_data)
+colnames(hnsc_count_data)[1] <- "gene_id"
+hnsc_count_data$gene_name <- gencode_map$gene[match(hnsc_count_data$gene_id, gencode_map$id)]
+
+hnsc_samples_match <- hnsc_samples_filtered %>% filter(primary_tumor_sample %in% hnsc_sample_order)
+saveRDS(hnsc_samples_match, file = "../clean_data/hnsc_lymph_samples_match.RDS")
+
+hnsc_count_mat <- hnsc_count_data %>%
+  column_to_rownames(var = "gene_id") %>%
+  dplyr::select(-gene_name) %>%
+  clean_names()
+
+hnsc_dds <- DESeqDataSetFromMatrix(
+  countData = hnsc_count_mat,
+  colData   = hnsc_samples_match,
+  design    = ~lymph_status
+)
+hnsc_DEs <- DESeq(hnsc_dds)
+saveRDS(hnsc_DEs, file = "../results/hnsc_lymph_DEs.RDS")
+
+resultsNames(hnsc_DEs)
+hnsc_res <- results(hnsc_DEs,
+  pAdjustMethod     = "BH",
+  contrast          = c("lymph_status", "high_lymph", "low_lymph"),
+  alpha             = 0.05,
+  independentFiltering = TRUE
+)
+```
+
+```{r hnsc_pca, echo=FALSE}
+hnsc_pca <- DE_pca(dds = hnsc_DEs, xvar = "lymph_status")
+print(hnsc_pca)
+ggsave("../results/figures/hnsc_lymph_pca.png", plot = hnsc_pca)
+```
+
+```{r hnsc_volcano_plot, fig.height=7, fig.width=7, echo=FALSE}
+hnsc_volcanoplot <- DE_table_volcano(
+  count_df           = hnsc_count_data,
+  dds                = hnsc_DEs,
+  res                = hnsc_res,
+  shrinkage_method   = "ashr",
+  xvar               = "lymph_status",
+  name_of_comparison = "lymph_status_low_lymph_vs_high_lymph",
+  first_group        = "N0",
+  second_group       = "N1a-N2b"
+)
+ggsave("../results/figures/hnsc_lymph_volcano.png", plot = hnsc_volcanoplot$volcano_plot)
+
+print(hnsc_volcanoplot$volcano_plot)
+print(hnsc_volcanoplot$top_50)
+
+saveRDS(hnsc_volcanoplot, file = "../clean_data/hnsc_volcanoplot_lymph.RDS")
+
+hnsc_DE_genes <- hnsc_volcanoplot$de_genes
+saveRDS(hnsc_DE_genes, file = "../results/hnsc_lymph_DE_genes.RDS")
+write.csv(hnsc_DE_genes[, "gene_name"], "../training_data/de_genes_hnsc_lymph.csv", row.names = FALSE)
+```
+
+### HNSC FGSEA
+
+```{r ranking_hnsc, echo=FALSE}
+hnsc_fc       <- hnsc_volcanoplot$res_shrink$log2FoldChange
+hnsc_p_val    <- hnsc_volcanoplot$res_shrink$pvalue
+hnsc_rownames <- hnsc_volcanoplot$res_shrink$gene_name
+
+hnsc_rankings <- prepare_rankings(log2foldchange = hnsc_fc, pvalues = hnsc_p_val, row_names = hnsc_rownames)
+hnsc_genes    <- toupper(hnsc_count_data$gene_name)
+
+# hallmark pathways
+hnsc_hmk_pathways <- prepare_gmt(hallmark_gmt_file, hnsc_genes)
+hnsc_fgsea_hmk    <- fgsea(pathways = hnsc_hmk_pathways, stats = hnsc_rankings, scoreType = "std")
+saveRDS(hnsc_fgsea_hmk, file = "../results/hnsc_lymph_fgsea_hmk.RDS")
+
+top_hmk_pathways <- hnsc_fgsea_hmk[head(order(pval), n = 20)][order(NES), pathway]
+hnsc_hmk_plot    <- plotGseaTable(hnsc_hmk_pathways[top_hmk_pathways], hnsc_rankings, hnsc_fgsea_hmk)
+ggsave(filename = "../results/figures/hnsc_lymph_hmk_plot.png", hnsc_hmk_plot)
+print(hnsc_hmk_plot)
+
+# reactome pathways
+hnsc_rtme_pathways <- prepare_gmt(reactome_gmt_file, hnsc_genes)
+hnsc_fgsea_rtme    <- fgsea(pathways = hnsc_rtme_pathways, stats = hnsc_rankings, scoreType = "std")
+saveRDS(hnsc_fgsea_rtme, file = "../results/hnsc_lymph_fgsea_rtme.RDS")
+
+top_rtme_pathways <- hnsc_fgsea_rtme[head(order(pval), n = 20)][order(NES), pathway]
+hnsc_rtme_plot    <- plotGseaTable(hnsc_rtme_pathways[top_rtme_pathways], hnsc_rankings, hnsc_fgsea_rtme)
+ggsave(filename = "../results/figures/hnsc_lymph_rtme_plot.png", hnsc_rtme_plot)
+print(hnsc_rtme_plot)
+```
+
+```{r brca_lymph}
+brca_marg_lymph <- brca_annot[, c("margin_status", "ajcc_nodes_pathologic_pn")]
+brca_marg_lymph <- brca_marg_lymph[-c(1, 2), ]
+
+brca_marg_lymph$lymph_cat <- ifelse(
+  brca_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N0", "N0 (i-)", "N0 (i+)", "N0 (mol+)"),
+  "N0",
+  ifelse(
+    brca_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N1", "N1a", "N1b", "N1c", "N1mi"),
+    "N1",
+    ifelse(
+      brca_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N2", "N2a", "N2b", "N2c"),
+      "N2",
+      ifelse(
+        brca_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N3", "N3a", "N3b", "N3c"),
+        "N3",
+        NA
+      )
+    )
+  )
+)
+
+brca_marg_lymph_clean <- brca_marg_lymph %>%
+  filter(margin_status %in% c("Positive", "Negative")) %>%
+  filter(!is.na(lymph_cat))
+
+ggplot(brca_marg_lymph_clean, aes(x = lymph_cat, fill = margin_status)) +
+  geom_bar() +
+  labs(title = "Distribution of Margin Status Across Lymph Stage, BRCA") +
+  theme_classic()
+
+brca_pos <- brca_marg_lymph_clean %>% filter(margin_status == "Positive")
+
+ggplot(brca_pos, aes(x = lymph_cat)) +
+  geom_bar(fill = "pink") +
+  labs(title = "Distribution of Lymph Stages in Positive Margins Cases, BRCA") +
+  theme_classic() +
+  guides(fill = "none")
+
+chisq.test(table(brca_marg_lymph_clean$margin_status, brca_marg_lymph_clean$lymph_cat), simulate.p.value = TRUE)
+```
+
+
+```{r hnsc_lymph}
+hnsc_marg_lymph <- hnsc_annot[, c("margin_status", "ajcc_nodes_pathologic_pn")]
+hnsc_marg_lymph <- hnsc_marg_lymph[-c(1, 2), ]
+
+hnsc_marg_lymph$lymph_cat <- ifelse(
+  hnsc_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N0", "N0 (i-)", "N0 (i+)", "N0 (mol+)"),
+  "N0",
+  ifelse(
+    hnsc_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N1", "N1a", "N1b", "N1c", "N1mi"),
+    "N1",
+    ifelse(
+      hnsc_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N2", "N2a", "N2b", "N2c"),
+      "N2",
+      ifelse(
+        hnsc_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N3", "N3a", "N3b", "N3c"),
+        "N3",
+        NA
+      )
+    )
+  )
+)
+
+hnsc_marg_lymph_clean <- hnsc_marg_lymph %>%
+  filter(margin_status %in% c("Positive", "Negative")) %>%
+  filter(!is.na(lymph_cat))
+
+ggplot(hnsc_marg_lymph_clean, aes(x = lymph_cat, fill = margin_status)) +
+  geom_bar() +
+  labs(title = "Distribution of Margin Status Across Lymph Stage, HNSC") +
+  theme_classic()
+
+hnsc_pos <- hnsc_marg_lymph_clean %>% filter(margin_status == "Positive")
+
+ggplot(hnsc_pos, aes(x = lymph_cat)) +
+  geom_bar(fill = "pink") +
+  labs(title = "Distribution of Lymph Stages in Positive Margins Cases, HNSC") +
+  theme_classic() +
+  guides(fill = "none")
+
+chisq.test(table(hnsc_marg_lymph_clean$margin_status, hnsc_marg_lymph_clean$lymph_cat), simulate.p.value = TRUE)
+```

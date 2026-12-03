@@ -1,0 +1,1104 @@
+---
+title: "Proteomics Validation for Surgical Margins Project"
+output:
+  md_document:
+    variant: gfm
+  html_document:
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 5,
+  fig.height = 5
+)
+
+library(dplyr)
+library(tidyr)
+library(readr)
+library(stringr)
+library(tibble)
+library(ggplot2)
+library(knitr)
+
+emit_table <- function(x, ...) {
+  knitr::kable(x, format = "pipe", ...)
+}
+
+results_dir <- file.path("results", "final_results")
+cohort_export <- read_csv(file.path(results_dir, "cohort_summary.csv"), show_col_types = FALSE)
+hmk_export <- read_csv(file.path(results_dir, "hallmark_rna_proteomics_comparison.csv"), show_col_types = FALSE)
+rtme_export <- read_csv(file.path(results_dir, "reactome_rna_proteomics_comparison.csv"), show_col_types = FALSE)
+cohort_count <- function(measure) {
+  value <- cohort_export$Count[cohort_export$Measure == measure]
+  if (length(value) != 1L || !is.finite(value)) stop("Invalid cohort count: ", measure)
+  value
+}
+```
+
+## Abstract
+
+This report evaluates whether protein abundance in CPTAC iTRAQ data is associated with surgical margin status in TCGA-BRCA and compares the proteomics results with the BRCA RNA-seq results. The cohort contains `r cohort_count("Proteomic sample profiles")` matched sample profiles from `r cohort_count("Positive-margin patients") + cohort_count("Negative-margin patients")` patients: `r cohort_count("Positive-margin patients")` positive-margin and `r cohort_count("Negative-margin patients")` negative-margin patients. After excluding proteins with more than 20% missingness, `r format(cohort_count("Proteins retained (<=20% missing)"), big.mark = ",")` of `r format(cohort_count("Proteins before missingness filter"), big.mark = ",")` proteins remain.
+
+232 significant genes were left after overlapping the BRCA RNA-seq DESeq2 output and our retained proteomic list. Of these 232 genes, 124 (53.4%) showed concordant fold-change directions. Pathway directional agreement was `r sprintf("%.1f", 100 * mean(sign(hmk_export$rna_NES) == sign(hmk_export$mean_difference)))`% for `r nrow(hmk_export)` matched Hallmark pathways and `r sprintf("%.1f", 100 * mean(sign(rtme_export$rna_NES) == sign(rtme_export$mean_difference)))`% for `r nrow(rtme_export)` matched Reactome pathways.
+
+## Data Source
+
+The protein measurements come from the [PDC000173 study](https://pdc.cancer.gov/pdc/study/PDC000173),
+stored as `CPTAC-TCGA/TCGA_Breast_BI_Proteome.itraq.tsv`.
+We use the **Log Ratio** columns, which contain relative protein
+abundance on a log2 scale. The Mean, Median, and StdDev summary rows are excluded from the analysis matrix.
+For sample-level QC, we matched iTRAQ profiles to clinical margin status
+using TCGA patient identifiers. For gene-level matching, we used each
+iTRAQ NCBIGeneID to look up its human NCBI record in
+`Homo_sapiens.gene_info`, then used its Ensembl cross-reference to obtain
+a GENCODE v36 symbol. When no GENCODE symbol was available, we went back
+to the NCBI symbol and then the original iTRAQ symbol. 
+
+### Log Ratio versus Unshared Log Ratio
+
+Both represent two extremes in handling the proteomic abundance signal.
+They often give similar values, but Unshared Log Ratio may summarize
+fewer measurements, whereas Log Ratio may combine abundance signals from
+homologous proteins. We decided to continue with the Log Ratio to increase an 
+already low coverage of the proteome ([PDC FAQ](https://proteomic.datacommons.cancer.gov/pdc/faq)).
+
+## Cohort and Data Quality Overview
+
+**Purpose:** Match TCGA-BRCA clinical margin status to CPTAC clinical records and iTRAQ sample columns, and retain proteins with at most 20% missing measurements across matched profiles. Each sample profile is kept separately, including multiple profiles from the same patient (aliquoted samples).
+
+The proteins in this iTRAQ matrix are not a
+genome-wide coverage of approximately all 20,000 protein-coding genes (dataset contains roughly 10,600 genes).
+This is because mass-spectrometry quantifies only proteins detectable from the
+available peptides, and protein abundance, peptide availability, and
+processing affect which proteins are represented.
+
+**Sanity Checks:** After completing an initial run through of our analysis, we wanted to make sure our gene identifiers were matching correctly and that we weren’t losing proteins along the way. We checked the NCBI and GENCODE mappings against the original iTRAQ data, including all Ensembl cross references, and confirmed that the measurements and row order stayed the same. After filtering, we had 8,858 proteins across 104 profiles from 101 patients. We also compared the RNA and protein matches by symbol and Ensembl ID, and found that two of our 11 shared genes had retained protein measurements.
+
+**Input files:** Clinical margin status comes from
+`data/nationwidechildrens.org_clinical_patient_brca.csv`; CPTAC case IDs
+come from `CPTAC-TCGA/PDC_study_clinical_07282026_141945.csv`. These are
+matched to sample identifiers in the TSV by adding the `TCGA-` prefix
+and taking the first 12 characters. Sample suffixes, including `.1` and `.2`,
+remain in the sample identifiers (these represent aliquoted samples which we decided to keep as separate samples).
+
+**How it was run:** The report uses `r cohort_count("Proteomic sample profiles")` profiles with matching
+clinical information. Missingness is the proportion of `NA` values across
+those profiles for each gene; genes with a 20% missingness or less are
+retained for downstream analysis.
+
+```{r load-data}
+brca_annot <- read_csv(
+  file.path("data", "nationwidechildrens.org_clinical_patient_brca.csv"),
+  show_col_types = FALSE
+)
+cptac <- read_csv(
+  file.path("CPTAC-TCGA", "PDC_study_clinical_07282026_141945.csv"),
+  show_col_types = FALSE
+)
+itraq_raw <- read_tsv(
+  file.path("CPTAC-TCGA", "TCGA_Breast_BI_Proteome.itraq.tsv"),
+  quote = "",
+  col_select = -c(Authority, Description, Organism, Chromosome, Locus),
+  show_col_types = FALSE,
+  name_repair = "minimal"
+)
+
+itraq_raw <- itraq_raw %>%
+  filter(!Gene %in% c("Mean", "Median", "StdDev")) %>%
+  rename(Gene_original = Gene) %>%
+  mutate(NCBIGeneID = as.character(NCBIGeneID))
+
+ncbi_gene_info <- read_tsv(
+  "Homo_sapiens.gene_info",
+  quote = "",
+  na = c("", "-"),
+  col_types = cols(.default = col_character()),
+  show_col_types = FALSE
+) %>%
+  filter(`#tax_id` == "9606") %>%
+  transmute(
+    NCBIGeneID = GeneID,
+    ncbi_symbol = Symbol,
+    ensembl_gene_ids = str_extract_all(
+      dbXrefs, "(?<=Ensembl:)ENSG[0-9]+"
+    )
+  ) %>%
+  semi_join(itraq_raw, by = "NCBIGeneID")
+
+ncbi_ensembl <- ncbi_gene_info %>%
+  select(NCBIGeneID, ensembl_gene_ids) %>%
+  unnest_longer(
+    ensembl_gene_ids,
+    values_to = "ensembl_gene_id",
+    keep_empty = TRUE
+  )
+
+gencode_id_symbol <- read_tsv(
+  "data/gencode.v36.annotation.gtf.gene.probemap",
+  col_types = cols(.default = col_character()),
+  show_col_types = FALSE
+) %>%
+  transmute(
+    ensembl_gene_id = sub("\\..*$", "", id),
+    gencode_symbol = na_if(gene, "")
+  ) %>%
+  distinct()
+
+ncbi_gencode <- ncbi_ensembl %>%
+  left_join(
+    gencode_id_symbol,
+    by = "ensembl_gene_id",
+    na_matches = "never"
+  ) %>%
+  filter(!is.na(gencode_symbol)) %>%
+  distinct(NCBIGeneID, gencode_symbol)
+
+ambiguous_ncbi_gencode <- ncbi_gencode %>%
+  count(NCBIGeneID) %>%
+  filter(n > 1)
+if (nrow(ambiguous_ncbi_gencode) > 0) {
+  stop("Ambiguous NCBI-to-GENCODE symbol mappings were found.")
+}
+
+itraq_raw <- itraq_raw %>%
+  left_join(
+    ncbi_gene_info %>% select(NCBIGeneID, ncbi_symbol),
+    by = "NCBIGeneID",
+    na_matches = "never"
+  ) %>%
+  left_join(
+    ncbi_gencode,
+    by = "NCBIGeneID",
+    na_matches = "never"
+  ) %>%
+  mutate(
+    Gene = coalesce(gencode_symbol, ncbi_symbol, Gene_original),
+    mapping_source = case_when(
+      !is.na(gencode_symbol) ~ "NCBI Ensembl ID -> GENCODE v36",
+      !is.na(ncbi_symbol) ~ "NCBI",
+      TRUE ~ "Original (unresolved)"
+    )
+  )
+
+if (anyNA(itraq_raw$Gene) || any(!nzchar(itraq_raw$Gene))) {
+  stop("Mapped iTRAQ gene names cannot be missing or empty.")
+}
+if (anyDuplicated(itraq_raw$Gene) > 0) {
+  stop("Mapped iTRAQ gene names must be unique.")
+}
+
+rna_margin_patients <- brca_annot %>%
+  mutate(
+    margin_status = str_to_lower(str_trim(margin_status)),
+    patient_id = substr(bcr_patient_barcode, 1, 12)
+  ) %>%
+  filter(
+    str_detect(patient_id, "^TCGA-"),
+    margin_status %in% c("positive", "negative")
+  )
+
+rna_patients <- unique(rna_margin_patients$patient_id)
+cptac_patients <- cptac %>%
+  pull(`Case Submitter ID`) %>%
+  as.character() %>%
+  substr(1, 12) %>%
+  unique()
+overlapping_patients <- intersect(rna_patients, cptac_patients)
+
+overlap_df <- rna_margin_patients %>%
+  filter(patient_id %in% overlapping_patients) %>%
+  select(patient_id, margin_status) %>%
+  distinct()
+
+itraq_genes <- itraq_raw %>%
+  filter(!Gene %in% c("Mean", "Median", "StdDev")) %>%
+  select(Gene, ends_with(" Log Ratio"), -contains("Unshared"))
+names(itraq_genes) <- sub(" Log Ratio$", "", names(itraq_genes))
+n_proteins_raw <- n_distinct(itraq_genes$Gene)
+
+log_ratio_cols <- itraq_genes
+
+sample_lookup <- tibble(col_name = names(log_ratio_cols)[-1]) %>%
+  mutate(
+    barcode = paste0("TCGA-", str_replace_all(col_name, "\\.", "-")),
+    patient_id = substr(barcode, 1, 12)
+  )
+
+overlap_cols <- sample_lookup %>%
+  filter(patient_id %in% overlapping_patients)
+sample_margin_lookup <- overlap_cols %>%
+  left_join(
+    overlap_df %>% distinct(patient_id, margin_status),
+    by = "patient_id"
+  )
+
+itraq_long <- log_ratio_cols %>%
+  select(Gene, all_of(overlap_cols$col_name)) %>%
+  pivot_longer(
+    -Gene,
+    names_to = "col_name",
+    values_to = "log_ratio"
+  ) %>%
+  left_join(sample_lookup, by = "col_name")
+
+missing_by_patient <- itraq_long %>%
+  group_by(patient_id) %>%
+  summarise(
+    n_total = n(),
+    n_na = sum(is.na(log_ratio)),
+    pct_na = 100 * n_na / n_total,
+    .groups = "drop"
+  ) %>%
+  left_join(overlap_df, by = "patient_id")
+
+protein_missingness <- itraq_long %>%
+  group_by(Gene) %>%
+  summarise(
+    n_samples = n(),
+    n_na = sum(is.na(log_ratio)),
+    pct_na = 100 * n_na / n_samples,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(pct_na))
+
+proteins_to_keep <- protein_missingness %>%
+  filter(pct_na <= 20) %>%
+  pull(Gene)
+n_proteins_filtered <- length(proteins_to_keep)
+
+sample_protein_df <- itraq_long %>%
+  filter(Gene %in% proteins_to_keep)
+sample_protein_wide <- sample_protein_df %>%
+  select(col_name, Gene, log_ratio) %>%
+  pivot_wider(
+    id_cols = col_name,
+    names_from = Gene,
+    values_from = log_ratio
+  )
+protein_samples <- sample_protein_wide %>%
+  select(col_name) %>%
+  left_join(
+    sample_margin_lookup %>% distinct(col_name, patient_id, margin_status),
+    by = "col_name"
+  ) %>%
+  mutate(
+    margin_status = factor(margin_status, levels = c("negative", "positive"))
+  )
+
+n_patients <- n_distinct(overlap_df$patient_id)
+n_positive_patients <- n_distinct(overlap_df$patient_id[overlap_df$margin_status == "positive"])
+n_negative_patients <- n_distinct(overlap_df$patient_id[overlap_df$margin_status == "negative"])
+n_samples <- nrow(protein_samples)
+n_positive_samples <- sum(protein_samples$margin_status == "positive", na.rm = TRUE)
+n_negative_samples <- sum(protein_samples$margin_status == "negative", na.rm = TRUE)
+```
+
+A bit more of a breakdown of the data: The matched cohort contains `r n_patients` patients (`r n_positive_patients` positive-margin and `r n_negative_patients` negative-margin) and `r n_samples` proteomic sample profiles (`r n_positive_samples` positive and `r n_negative_samples` negative). The iTRAQ file contains `r n_proteins_raw` proteins before filtering; `r n_proteins_filtered` pass the missingness filter.
+
+```{r cohort-table}
+cohort_summary <- tibble(
+  Measure = c(
+    "Positive-margin patients",
+    "Negative-margin patients",
+    "Proteomic sample profiles",
+    "Proteins before missingness filter",
+    "Proteins retained (<=20% missing)"
+  ),
+  Count = c(
+    as.character(n_positive_patients),
+    as.character(n_negative_patients),
+    as.character(n_samples),
+    as.character(n_proteins_raw),
+    as.character(n_proteins_filtered)
+  )
+)
+```
+
+Missingness was checked by patient-level and protein-level to create a filtering threshold:
+
+```{r missingness-plots}
+ggplot(missing_by_patient, aes(x = pct_na, fill = margin_status)) +
+  geom_histogram(
+    breaks = seq(0, 100, by = 5),
+    boundary = 0,
+    closed = "left",
+    alpha = 0.75
+  ) +
+  scale_x_continuous(breaks = seq(0, 100, by = 10)) +
+  labs(
+    title = "Missingness by Patient",
+    x = "Missingness across iTRAQ observations (%)",
+    y = "Patients",
+    fill = "Margin status"
+  ) +
+  theme_classic()
+```
+
+```{r protein-missingness-plot}
+ggplot(protein_missingness, aes(x = pct_na)) +
+  geom_histogram(
+    breaks = seq(0, 100, by = 5),
+    boundary = 0,
+    closed = "left",
+    fill = "steelblue"
+  ) +
+  labs(
+    title = "Missingness by Protein",
+    x = "Missingness across matched samples (%)",
+    y = "Proteins"
+  ) +
+  theme_classic()
+```
+
+```{r protein-missingness-zoom-plot}
+protein_missingness %>%
+  filter(pct_na >= 10, pct_na <= 100) %>%
+  ggplot(aes(x = pct_na)) +
+  geom_histogram(
+    breaks = seq(10, 100, by = 5),
+    boundary = 10,
+    closed = "left",
+    fill = "steelblue"
+  ) +
+  scale_x_continuous(
+    breaks = seq(10, 100, by = 5),
+    limits = c(10, 100)
+  ) +
+  labs(
+    title = "Missingness by Protein (10-100%)",
+    x = "Missingness across matched samples (%)",
+    y = "Proteins"
+  ) +
+  theme_classic()
+```
+
+The following plots compare patient-level missingness by margin status and
+show the sample-profile PCA colored by margin status.
+
+```{r cohort-qc-figures}
+missing_by_margin <- missing_by_patient %>%
+  filter(!is.na(margin_status)) %>%
+  mutate(
+    margin_status = factor(
+      margin_status,
+      levels = c("negative", "positive")
+    )
+  )
+
+ggplot(
+  missing_by_margin,
+  aes(x = margin_status, y = pct_na, fill = margin_status)
+) +
+  geom_boxplot(width = 0.55, outlier.shape = NA, alpha = 0.7) +
+  geom_jitter(
+    width = 0.12,
+    size = 2,
+    alpha = 0.7,
+    color = "black"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "negative" = "#F8766D",
+      "positive" = "#00BFC4"
+    )
+  ) +
+  scale_y_continuous(
+    limits = c(0, 30),
+    breaks = seq(0, 30, by = 5),
+    expand = c(0, 0)
+  ) +
+  labs(
+    title = "Patient Missingness by Margin Status",
+    x = "Margin Status",
+    y = "Missingness (%)",
+    fill = "margin_status"
+  )
+```
+
+```{r cohort-pca-figure}
+pca_protein_matrix <- itraq_long %>%
+  semi_join(
+    overlap_df %>% distinct(patient_id),
+    by = "patient_id"
+  ) %>%
+  pivot_wider(
+    id_cols = col_name,
+    names_from = Gene,
+    values_from = log_ratio
+  ) %>%
+  column_to_rownames("col_name") %>%
+  as.matrix()
+
+for (protein in colnames(pca_protein_matrix)) {
+  missing_values <- is.na(pca_protein_matrix[, protein])
+  if (any(missing_values)) {
+    pca_protein_matrix[missing_values, protein] <- median(
+      pca_protein_matrix[, protein],
+      na.rm = TRUE
+    )
+  }
+}
+
+pca_result <- prcomp(
+  pca_protein_matrix,
+  center = TRUE,
+  scale. = TRUE
+)
+pca_variance_explained <- 100 * pca_result$sdev^2 / sum(pca_result$sdev^2)
+
+pca_plot_data <- as.data.frame(pca_result$x[, 1:2]) %>%
+  rownames_to_column("col_name") %>%
+  left_join(
+    sample_margin_lookup %>% distinct(col_name, patient_id, margin_status),
+    by = "col_name"
+  ) %>%
+  mutate(
+    margin_status = factor(
+      margin_status,
+      levels = c("negative", "positive")
+    )
+  )
+
+ggplot(
+  pca_plot_data,
+  aes(x = PC1, y = PC2, color = margin_status)
+) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(
+    values = c(
+      "negative" = "blue",
+      "positive" = "red"
+    )
+  ) +
+  labs(
+    title = "Patient-Level Proteomics PCA by Margin Status",
+    x = sprintf(
+      "PC1 (%.1f%% variance explained)",
+      pca_variance_explained[[1]]
+    ),
+    y = sprintf(
+      "PC2 (%.1f%% variance explained)",
+      pca_variance_explained[[2]]
+    ),
+    color = "Margin Status"
+  ) +
+  theme_classic()
+```
+
+## Evaluation of the 11 Cross-Cancer Shared DETs
+
+**Purpose:** Check whether the 11 transcripts shared across the BRCA,
+SARC, and HNSC RNA-seq analyses are represented in the iTRAQ data, pass
+the protein missingness filter, and show the same direction of change
+between margin groups.
+
+The table below identifies which shared genes are present, their
+missingness across matched profiles, and whether they pass the <=20%
+missingness filter. Protein effects are reported only for retained genes.
+
+**Input and method:** The shared-gene set and BRCA RNA statistics are
+loaded from `results/shared_brca_de.RDS`, created by the RNA-seq analysis.
+Gene symbols are matched to the iTRAQ `Gene` column. Protein fold change is the
+positive-margin mean log ratio minus the negative-margin mean log ratio.
+
+```{r shared-dets}
+shared_brca_de <- readRDS(file.path("results", "shared_brca_de.RDS"))
+
+shared_dets_protein <- sample_protein_df %>%
+  filter(Gene %in% shared_brca_de$gene_name) %>%
+  left_join(
+    protein_samples %>% distinct(col_name, margin_status),
+    by = "col_name"
+  ) %>%
+  group_by(Gene) %>%
+  summarise(
+    mean_negative = mean(log_ratio[margin_status == "negative"], na.rm = TRUE),
+    mean_positive = mean(log_ratio[margin_status == "positive"], na.rm = TRUE),
+    protein_log2fc = mean_positive - mean_negative,
+    .groups = "drop"
+  )
+
+shared_dets_table <- shared_brca_de %>%
+  transmute(
+    gene_name,
+    rna_log2fc = log2FoldChange,
+    rna_padj = padj
+  ) %>%
+  left_join(
+    protein_missingness %>% select(Gene, pct_na),
+    by = c("gene_name" = "Gene")
+  ) %>%
+  left_join(shared_dets_protein, by = c("gene_name" = "Gene")) %>%
+  mutate(
+    present_in_itraq = !is.na(pct_na),
+    retained_after_filter = present_in_itraq & pct_na <= 20,
+    protein_direction = case_when(
+      !retained_after_filter ~ NA_character_,
+      protein_log2fc > 0 ~ "Up",
+      protein_log2fc < 0 ~ "Down",
+      TRUE ~ "No change"
+    ),
+    direction_concordant = if_else(
+      retained_after_filter,
+      sign(rna_log2fc) == sign(protein_log2fc),
+      NA
+    )
+  ) %>%
+  arrange(desc(retained_after_filter), pct_na)
+
+emit_table(
+  shared_dets_table %>%
+    transmute(
+      Gene = gene_name,
+      `Present in iTRAQ` = if_else(present_in_itraq, "Yes", "No"),
+      `Missing (%)` = round(pct_na, 1),
+      `Retained after filter` = retained_after_filter,
+      `RNA log2FC` = round(rna_log2fc, 3),
+      `Protein log2FC` = round(protein_log2fc, 3),
+      `Direction agrees` = direction_concordant
+    ),
+  caption = "Proteomic coverage and direction for the cross-cancer shared DE genes"
+)
+```
+
+```{r shared-dets-plot}
+shared_dets_plot_data <- shared_dets_table %>%
+  filter(
+    retained_after_filter,
+    is.finite(rna_log2fc),
+    is.finite(protein_log2fc)
+  )
+
+ggplot(
+  shared_dets_plot_data,
+  aes(x = rna_log2fc, y = protein_log2fc, label = gene_name)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(color = "steelblue", size = 4) +
+  ggrepel::geom_text_repel(size = 4, box.padding = 0.5) +
+  labs(
+    title = "Cross-Cancer Shared DETs",
+    x = "RNA-seq log2 fold change",
+    y = "Protein log2 fold change (positive - negative)"
+  ) +
+  theme_classic()
+```
+
+## Gene-Level Directional Concordance
+
+**Purpose:** Assess whether significant BRCA RNA-seq genes and their
+measured, retained proteins show matching directions of change between
+margin groups. Concordance is determined by whether the RNA-seq log2 fold
+change and positive-minus-negative protein log-ratio difference have the
+same sign.
+
+To calculate gene-level concordance, we used the proteomics data filtered by the 20% missingness rule and overlapped this list with the saved significant BRCA RNA-seq genes (n = 1655; padj < 0.05).
+
+**Input and method:** The BRCA DESeq2 table is loaded from
+`results/brca_DE_genes.RDS` which was run and calculated in `surgical_margins_rna_analysis.Rmd`. Rows with `padj < 0.05` were retained and
+RNA-seq and protein measurements are matched by gene symbol. No
+protein-level significance cutoff is used for this comparison.
+
+```{r gene-concordance}
+brca_de_genes <- readRDS(file.path("results", "brca_DE_genes.RDS")) %>%
+  filter(!is.na(gene_name), !is.na(padj), padj < 0.05) %>%
+  distinct(gene_name, .keep_all = TRUE)
+
+gene_level_concordance <- sample_protein_df %>%
+  filter(Gene %in% brca_de_genes$gene_name) %>%
+  left_join(
+    protein_samples %>% distinct(col_name, margin_status),
+    by = "col_name"
+  ) %>%
+  group_by(Gene) %>%
+  summarise(
+    mean_negative = mean(log_ratio[margin_status == "negative"], na.rm = TRUE),
+    mean_positive = mean(log_ratio[margin_status == "positive"], na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    brca_de_genes %>%
+      transmute(
+        Gene = gene_name,
+        rna_log2fc = log2FoldChange,
+        rna_padj = padj
+      ),
+    by = "Gene"
+  ) %>%
+  mutate(
+    protein_log2fc = mean_positive - mean_negative,
+    direction_concordant = sign(rna_log2fc) == sign(protein_log2fc)
+  ) %>%
+  filter(is.finite(rna_log2fc), is.finite(protein_log2fc)) %>%
+  arrange(rna_padj)
+
+n_degs <- nrow(brca_de_genes)
+n_gene_overlap <- nrow(gene_level_concordance)
+n_gene_concordant <- sum(gene_level_concordance$direction_concordant, na.rm = TRUE)
+pct_gene_concordant <- 100 * n_gene_concordant / n_gene_overlap
+```
+
+There are `r n_degs` significant RNA-seq genes, of which `r n_gene_overlap` overlap with filtered proteins. `r n_gene_concordant` of these `r n_gene_overlap` genes (`r sprintf("%.1f", pct_gene_concordant)`%) have concordant fold-change directions.
+
+```{r concordance-plot}
+ggplot(
+  gene_level_concordance,
+  aes(rna_log2fc, protein_log2fc, color = direction_concordant)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(size = 2.5, alpha = 0.8) +
+  scale_color_manual(
+    values = c(`FALSE` = "red", `TRUE` = "blue"),
+    labels = c(`FALSE` = "Discordant", `TRUE` = "Concordant"),
+    name = "Direction"
+  ) +
+  labs(
+    title = "RNA-seq vs. Proteomics Fold Changes",
+    x = "RNA-seq log2 fold change",
+    y = "Protein log-ratio difference (positive - negative)"
+  ) +
+  theme_classic()
+```
+
+### Bootstrap Subsampling for Cohort Imbalance
+
+**Purpose:** Wanted to see how sensitive the gene-level directional concordance
+estimate is because of the imbalance between the positive- and
+negative-margin profiles.
+
+Since the positive-margin group has only `r n_positive_samples` samples and the negative-margin group has `r n_negative_samples`, we kept the 10 positive samples fixed and repeatedly sampled 10 negative samples without replacement to check how the imbalance affects directional concordance. This was repeated 1,000 times.
+
+```{r subsampling}
+set.seed(4)
+overlapping_genes <- gene_level_concordance$Gene
+protein_subsampling_matrix <- sample_protein_df %>%
+  filter(Gene %in% overlapping_genes) %>%
+  pivot_wider(
+    id_cols = Gene,
+    names_from = col_name,
+    values_from = log_ratio
+  )
+subsampling_matrix <- protein_subsampling_matrix %>%
+  select(-Gene) %>%
+  as.matrix()
+rownames(subsampling_matrix) <- protein_subsampling_matrix$Gene
+
+rna_sign <- setNames(
+  sign(gene_level_concordance$rna_log2fc),
+  gene_level_concordance$Gene
+)[rownames(subsampling_matrix)]
+positive_cols <- protein_samples %>%
+  filter(margin_status == "positive") %>%
+  pull(col_name) %>%
+  intersect(colnames(subsampling_matrix))
+negative_cols <- protein_samples %>%
+  filter(margin_status == "negative") %>%
+  pull(col_name) %>%
+  intersect(colnames(subsampling_matrix))
+
+mean_positive <- rowMeans(
+  subsampling_matrix[, positive_cols, drop = FALSE],
+  na.rm = TRUE
+)
+subsampling_concordance <- replicate(1000, {
+  sampled_negative <- sample(negative_cols, size = 10, replace = FALSE)
+  mean_negative <- rowMeans(
+    subsampling_matrix[, sampled_negative, drop = FALSE],
+    na.rm = TRUE
+  )
+  mean(
+    sign(mean_positive - mean_negative) == rna_sign,
+    na.rm = TRUE
+  )
+})
+subsampling_interval <- quantile(subsampling_concordance, c(0.025, 0.975))
+subsampling_mean <- mean(subsampling_concordance)
+subsampling_median <- median(subsampling_concordance)
+```
+
+Mean concordance was `r sprintf("%.2f", 100 * subsampling_mean)`%, median concordance was `r sprintf("%.2f", 100 * subsampling_median)`%, and the 95% percentile subsampling interval was [`r sprintf("%.2f", 100 * subsampling_interval[[1]])`%, `r sprintf("%.2f", 100 * subsampling_interval[[2]])`%].
+
+```{r subsampling-plot}
+ggplot(tibble(concordance = 100 * subsampling_concordance), aes(concordance)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    bins = 20,
+    fill = "steelblue",
+    color = "white",
+    alpha = 0.7
+  ) +
+  geom_density(color = "darkblue", linewidth = 1) +
+  geom_vline(
+    xintercept = 100 * subsampling_mean,
+    color = "firebrick",
+    linewidth = 1
+  ) +
+  geom_vline(
+    xintercept = 100 * subsampling_interval,
+    color = "firebrick",
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Gene-Level Concordance Across Negative-Profile Subsamples",
+    x = "Directional concordance (%)",
+    y = "Density"
+  ) +
+  theme_classic()
+```
+
+## Pathway-Level Analysis
+
+**Purpose:** Wanted to evaluate whether protein-level pathway scores align with the RNA-seq pathway results.
+
+ssGSEA was run first to generate a pathway score for each sample from proteomic
+measurements (gives one score per pathway per sample). Then for each pathway, a two-sided Wilcoxon rank-sum test compares those sample-level scores between the
+positive- and negative-margin samples. That tests whether the pathway score distributions differ between margin groups. P-values are adjusted for each
+pathway collection using Benjamini–Hochberg. Then, to compare the results, we matched the pathway names with the RNA-seq level pathway run. For each pathway, we calculated the mean ssGSEA score in positive-margin samples minus the mean score in negative-margin samples, and compared this proteomic difference with the RNA-seq FGSEA normalized enrichment score (NES).
+
+**Proteomics pathway inputs:** ssGSEA scores were run and calculated locally using
+GSVA and the filtered matrix
+`data/ssgsea/sample_protein_wide_itraq.RDS`. Gene sets come from
+`data/h.all.v2024.1.Hs.symbols.gmt` (Hallmark) and
+`data/c2.cp.reactome.v2024.1.Hs.symbols.gmt` (Reactome). The score files
+are `results/ssgsea/ssgsea_hallmark_itraq_scores.csv` and
+`results/ssgsea/ssgsea_reactome_itraq_scores.csv`. The local workflow
+imputes non-finite values with each protein's median across samples.
+
+**RNA pathway inputs and comparison:** FGSEA results are loaded from
+`results/brca_fgsea_hmk_res.RDS` and
+`results/brca_fgsea_rtme_res.RDS`; these are saved outputs of the BRCA
+RNA-seq analysis. 
+
+```{r pathway-analysis}
+ssgsea_hmk <- read_csv("results/ssgsea/ssgsea_hallmark_itraq_scores.csv", show_col_types = FALSE)
+ssgsea_rtme <- read_csv("results/ssgsea/ssgsea_reactome_itraq_scores.csv", show_col_types = FALSE)
+for (scores in list(ssgsea_hmk, ssgsea_rtme)) {
+  if (!setequal(setdiff(names(scores), "pathway"), protein_samples$col_name)) {
+    stop("Saved ssGSEA sample identifiers do not match the report cohort.")
+  }
+}
+brca_fgsea_hmk <- readRDS(file.path("results", "brca_fgsea_hmk_res.RDS")) %>%
+  as.data.frame()
+brca_fgsea_rtme <- readRDS(file.path("results", "brca_fgsea_rtme_res.RDS")) %>%
+  as.data.frame()
+
+compare_ssgsea <- function(scores) {
+  scores %>%
+    pivot_longer(
+      cols = -pathway,
+      names_to = "col_name",
+      values_to = "ssgsea_score"
+    ) %>%
+    left_join(
+      protein_samples %>% distinct(col_name, margin_status),
+      by = "col_name"
+    ) %>%
+    filter(!is.na(margin_status)) %>%
+    group_by(pathway) %>%
+    summarise(
+      mean_negative = mean(ssgsea_score[margin_status == "negative"], na.rm = TRUE),
+      mean_positive = mean(ssgsea_score[margin_status == "positive"], na.rm = TRUE),
+      mean_difference = mean_positive - mean_negative,
+      wilcox_p_value = wilcox.test(
+        ssgsea_score[margin_status == "positive"],
+        ssgsea_score[margin_status == "negative"],
+        exact = FALSE
+      )$p.value,
+      .groups = "drop"
+    ) %>%
+    mutate(wilcox_padj = p.adjust(wilcox_p_value, method = "BH"))
+}
+
+ssgsea_hmk_test <- compare_ssgsea(ssgsea_hmk)
+ssgsea_rtme_test <- compare_ssgsea(ssgsea_rtme)
+
+merge_pathways <- function(protein_test, rna_test) {
+  protein_test %>%
+    inner_join(
+      rna_test %>%
+        select(pathway, rna_NES = NES, rna_padj = padj),
+      by = "pathway"
+    ) %>%
+    filter(is.finite(rna_NES), is.finite(mean_difference))
+}
+
+hmk_comparison <- merge_pathways(ssgsea_hmk_test, brca_fgsea_hmk)
+rtme_comparison <- merge_pathways(ssgsea_rtme_test, brca_fgsea_rtme)
+hmk_correlation <- cor.test(
+  hmk_comparison$rna_NES,
+  hmk_comparison$mean_difference,
+  method = "spearman",
+  exact = FALSE
+)
+rtme_correlation <- cor.test(
+  rtme_comparison$rna_NES,
+  rtme_comparison$mean_difference,
+  method = "spearman",
+  exact = FALSE
+)
+
+pathway_summary <- tibble(
+  Collection = c("Hallmark", "Reactome"),
+  `ssGSEA pathways tested` = c(nrow(ssgsea_hmk_test), nrow(ssgsea_rtme_test)),
+  `Significant after BH correction` = c(
+    sum(ssgsea_hmk_test$wilcox_padj < 0.05, na.rm = TRUE),
+    sum(ssgsea_rtme_test$wilcox_padj < 0.05, na.rm = TRUE)
+  ),
+  `Matched pathways` = c(nrow(hmk_comparison), nrow(rtme_comparison)),
+  `Directional agreement (%)` = c(
+    100 * mean(sign(hmk_comparison$rna_NES) == sign(hmk_comparison$mean_difference)),
+    100 * mean(sign(rtme_comparison$rna_NES) == sign(rtme_comparison$mean_difference))
+  ),
+  `Spearman rho` = c(
+    unname(hmk_correlation$estimate),
+    unname(rtme_correlation$estimate)
+  ),
+  `Correlation p-value` = c(
+    hmk_correlation$p.value,
+    rtme_correlation$p.value
+  )
+)
+```
+
+```{r pathway-summary-table}
+emit_table(
+  pathway_summary %>%
+    mutate(
+      `Directional agreement (%)` = round(`Directional agreement (%)`, 1),
+      `Spearman rho` = round(`Spearman rho`, 3),
+      `Correlation p-value` = signif(`Correlation p-value`, 3)
+    ),
+  caption = "Proteomics pathway tests and RNA–protein pathway concordance"
+)
+
+```
+
+```{r pathway-page-break, results='asis'}
+if (knitr::pandoc_to("gfm")) {
+  cat("\\\\newpage\n")
+} else if (knitr::is_latex_output()) {
+  cat("\\newpage\n")
+}
+```
+
+```{r pathway-plots, fig.width=5, fig.height=3}
+ggplot(hmk_comparison, aes(rna_NES, mean_difference)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(color = "steelblue", size = 3, alpha = 0.8) +
+  labs(
+    title = "Hallmark: RNA-seq NES vs. Proteomics ssGSEA Difference",
+    x = "RNA-seq FGSEA NES",
+    y = "Proteomics ssGSEA mean difference (positive - negative)"
+  ) +
+  theme_classic()
+```
+
+```{r reactome-pathway-plot, fig.width=5, fig.height=3}
+ggplot(rtme_comparison, aes(rna_NES, mean_difference)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(color = "steelblue", size = 2, alpha = 0.6) +
+  labs(
+    title = "Reactome: RNA-seq NES vs. Proteomics ssGSEA Difference",
+    x = "RNA-seq FGSEA NES",
+    y = "Proteomics ssGSEA mean difference (positive - negative)"
+  ) +
+  theme_classic()
+```
+
+## Extended Sanity Checks (only proteomic data)
+
+**Limma Run:** We initially tested concordance using the difference in means between margin groups and comparing that with our RNA-seq level findings. But now we also wanted to test whether individual **protein** ratios differ between
+positive- and negative-margin samples (doing differential expression analysis on just proteomic data). To do so, we used Limma (a tool commonly used for differential expression analysis). The output is a per-protein differential analysis table with the estimated positive-minus-negative log2 fold change (logFC), average expression, moderated t-statistic, raw p-value, BH-adjusted p-value, and more. (Main output is log2 fold change across margin groups). 
+
+**Wilcoxon Rank-Sum:** We also ran a two-sided Wilcoxon rank-sum test
+on the protein measurements as a complementary check to Limma. This was
+a separate analysis of the positive- and negative-margin measurements. For each protein, it reports the raw and BH-adjusted p-values, significance at adjusted p < 0.05, positive- and
+negative-margin group summaries, and more. The p-value is based on the ranks of the measurements. For the uncentered analysis, the reported group summaries are mean log ratios; for the median-centered analysis, they are medians of the median-centered log ratios. This was run both on the uncentered log ratios and on the sample-median-centered log ratios to check whether the group differences would remain after median centering.
+
+**Normality Check:** Shapiro–Wilk test was used to check
+normality within each margin group. This was checked visually with histograms to see the general distribution of the proteomic data.
+
+**Median-Centering Analysis:** We subtracted each sample’s median across retained proteins from its protein measurements, then reran the Wilcoxon rank-sum test for each protein. This checked whether positive-versus-negative group differences were sensitive to sample-wide shifts.
+
+**Input and result files:** The four tables are
+`protein_limma_results.csv`,
+`protein_mann_whitney_results.csv`,
+`protein_mann_whitney_median_centered_results.csv`,
+`protein_shapiro_wilk_results.csv`. They are exported in their individual
+analysis chunks in `proteomics_analysis.Rmd`.
+
+```{r load-protein-tests}
+required_protein_files <- file.path(
+  results_dir,
+  c(
+    "protein_limma_results.csv",
+    "protein_mann_whitney_results.csv",
+    "protein_mann_whitney_median_centered_results.csv",
+    "protein_shapiro_wilk_results.csv",
+    "protein_shapiro_wilk_summary.csv"
+  )
+)
+if (!all(file.exists(required_protein_files))) {
+  stop(
+    "Run the protein-test chunks in proteomics_analysis.Rmd ",
+    "before rendering this report. Missing files: ",
+    paste(required_protein_files[!file.exists(required_protein_files)], collapse = ", ")
+  )
+}
+limma_results <- read_csv(
+  file.path(results_dir, "protein_limma_results.csv"),
+  show_col_types = FALSE
+)
+mann_whitney_results <- read_csv(
+  file.path(results_dir, "protein_mann_whitney_results.csv"),
+  show_col_types = FALSE
+)
+median_centered_results <- read_csv(
+  file.path(results_dir, "protein_mann_whitney_median_centered_results.csv"),
+  show_col_types = FALSE
+)
+shapiro_results <- read_csv(
+  file.path(results_dir, "protein_shapiro_wilk_results.csv"),
+  show_col_types = FALSE
+)
+shapiro_summary <- read_csv(
+  file.path(results_dir, "protein_shapiro_wilk_summary.csv"),
+  show_col_types = FALSE
+)
+
+for (genes in list(
+  limma_results$Gene,
+  mann_whitney_results$protein_name,
+  median_centered_results$protein_name,
+  shapiro_results$Gene
+)) {
+  if (!setequal(genes, proteins_to_keep)) {
+    stop("Imported protein-test results do not match the report's filtered protein set.")
+  }
+}
+
+protein_test_summary <- tibble(
+  Test = c(
+    "Limma, uncentered log ratios",
+    "Wilcoxon rank-sum, uncentered log ratios",
+    "Wilcoxon rank-sum, sample-median-centered log ratios"
+  ),
+  `Proteins tested` = c(
+    nrow(limma_results),
+    nrow(mann_whitney_results),
+    nrow(median_centered_results)
+  ),
+  `Raw p < 0.05` = c(
+    sum(limma_results$P.Value < 0.05, na.rm = TRUE),
+    sum(mann_whitney_results$raw_p_value < 0.05, na.rm = TRUE),
+    sum(median_centered_results$raw_p_value < 0.05, na.rm = TRUE)
+  ),
+  `Adjusted p < 0.05` = c(
+    sum(limma_results$adj.P.Val < 0.05, na.rm = TRUE),
+    sum(mann_whitney_results$adjusted_p_value < 0.05, na.rm = TRUE),
+    sum(median_centered_results$adjusted_p_value < 0.05, na.rm = TRUE)
+  ),
+  `Smallest adjusted p-value` = c(
+    min(limma_results$adj.P.Val, na.rm = TRUE),
+    min(mann_whitney_results$adjusted_p_value, na.rm = TRUE),
+    min(median_centered_results$adjusted_p_value, na.rm = TRUE)
+  )
+)
+```
+
+```{r protein-summary-page-break, results='asis'}
+if (knitr::pandoc_to("gfm")) {
+  cat("\\\\newpage\n")
+} else if (knitr::is_latex_output()) {
+  cat("\\newpage\n")
+}
+```
+
+**Protein-level differential test summary**
+
+```{r protein-test-summary}
+emit_table(
+  protein_test_summary %>%
+    mutate(`Smallest adjusted p-value` = signif(`Smallest adjusted p-value`, 3))
+)
+```
+
+<!-- ```{r shapiro-summary}
+emit_table(
+  shapiro_summary %>%
+    select(
+      `Margin status` = margin_status,
+      `Normality classification` = normality_classification,
+      `Proteins` = n_proteins,
+      `Percent of proteins` = percent_proteins
+    ) %>%
+    mutate(`Percent of proteins` = round(`Percent of proteins`, 1)),
+  caption = "Shapiro-Wilk normality results after BH correction"
+)
+``` -->
+
+**Top 10 proteins from limma, ordered by adjusted p-value**
+
+```{r top-protein-results}
+emit_table(
+  limma_results %>%
+    arrange(adj.P.Val) %>%
+    slice_head(n = 10) %>%
+    transmute(
+      Protein = Gene,
+      `log2 fold change` = round(logFC, 3),
+      `Raw p-value` = signif(P.Value, 3),
+      `Adjusted p-value` = signif(adj.P.Val, 3)
+    )
+)
+```
+
+**Top 10 uncentered Wilcoxon rank-sum results, ordered by adjusted p-value**
+
+```{r top-uncentered-wilcoxon-results}
+emit_table(
+  mann_whitney_results %>%
+    arrange(adjusted_p_value) %>%
+    slice_head(n = 10) %>%
+    transmute(
+      Protein = protein_name,
+      `Mean positive` = round(mean_positive, 3),
+      `Mean negative` = round(mean_negative, 3),
+      `Raw p-value` = signif(raw_p_value, 3),
+      `Adjusted p-value` = signif(adjusted_p_value, 3)
+    )
+)
+```
+
+**Top 10 sample-median-centered Wilcoxon rank-sum results**
+
+```{r top-centered-wilcoxon-results}
+emit_table(
+  median_centered_results %>%
+    arrange(adjusted_p_value) %>%
+    slice_head(n = 10) %>%
+    transmute(
+      Protein = protein_name,
+      `Median positive (centered)` = round(median_positive, 3),
+      `Median negative (centered)` = round(median_negative, 3),
+      `Raw p-value` = signif(raw_p_value, 3),
+      `Adjusted p-value` = signif(adjusted_p_value, 3)
+    )
+)
+```
+
+## Summary
+
+After conducting basic QC and missingness thresholding, 232 significant BRCA RNA-seq genes overlapped with the retained proteins. From these, 124 (53.4483%) showed directional agreement. At the pathway level, `r sum(ssgsea_hmk_test$wilcox_padj < 0.05, na.rm = TRUE)` Hallmark pathways and `r sum(ssgsea_rtme_test$wilcox_padj < 0.05, na.rm = TRUE)` Reactome pathways passed BH correction. The protein-level results identified `r protein_test_summary[["Adjusted p < 0.05"]][[1]]` significant proteins in limma, `r protein_test_summary[["Adjusted p < 0.05"]][[2]]` in the uncentered Wilcoxon rank-sum test, and `r protein_test_summary[["Adjusted p < 0.05"]][[3]]` in the sample-median-centered Wilcoxon rank-sum test after BH correction.
+
+## Conclusion
+
+We did not see much concordance between the BRCA RNA-seq results and the proteomic data. This may reflect limits of our cohort rather than evidence against a true relationship. First, the cohort has only 10 positive-margin patients, which limits statistical power and may make the data too sparse to detect consistent effects. Second, the analysis was restricted to BRCA patients, so the results may not generalize to other cancer types. Third, the iTRAQ data covers only about 10,600 proteins, so many RNA-level findings, including most of the cross-cancer shared transcripts, couldn't be seen at the protein level. Regardless of the cause, these results do not validate the RNA-level markers at the protein level. Further analysis with different cohorts and larger sample sizes is needed, ideally including more positive-margin samples and other cancer types.

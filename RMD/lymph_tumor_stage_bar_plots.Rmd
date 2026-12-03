@@ -1,0 +1,126 @@
+---
+title: "Surgical Margins Bar Plots"
+author: "Erika Li"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r packages, include=FALSE}
+library(dplyr)
+library(janitor)
+library(tidyverse)
+library(purrr)
+library(readr)
+library(knitr)
+```
+
+
+```{r}
+brca_annot <- read_csv("/Users/eli/Downloads/nationwidechildrens.org_clinical_patient_brca.csv") %>%
+  clean_names()
+# get list of samples in annotation file and remove them from analysis
+brca_clinical <- read_tsv("/Users/eli/Downloads/brca_annotations.txt")
+brca_annot <- subset(brca_annot, !(tolower(bcr_patient_uuid) %in% c(brca_clinical$entity_id)))
+brca_samples <- brca_annot[-c(1,2), c("bcr_patient_barcode", "ajcc_tumor_pathologic_pt", "ajcc_nodes_pathologic_pn")]
+brca_samples <- brca_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+brca_samples$bcr_patient_barcode <- gsub("-", "_", brca_samples$bcr_patient_barcode)
+# select samples with positive/negative margin status and primary tumor only [01A]
+brca_samples_filtered <- brca_samples %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+```
+
+```{r}
+brca_marg_stage <- brca_annot[,c("margin_status","ajcc_tumor_pathologic_pt")] # extract just margin and stage cols
+brca_marg_stage <- brca_marg_stage[-c(1,2),] # remove first two rows, which are colnames and not values
+brca_marg_stage$tumor_stage_cat <- ifelse(brca_marg_stage$ajcc_tumor_pathologic_pt %in% c("T1","T1a","T1b","T1c"), "T1",ifelse(brca_marg_stage$ajcc_tumor_pathologic_pt %in% c("T2","T2a","T2b"),"T2",ifelse(brca_marg_stage$ajcc_tumor_pathologic_pt %in%c("T3","T3a"),"T3",ifelse(brca_marg_stage$ajcc_tumor_pathologic_pt %in%c("T4","T4b","T4d"),"T4","TX"))))
+
+brca_marg_stage_clean <- brca_marg_stage[brca_marg_stage$margin_status %in% c("Positive","Negative"),]
+ggplot(brca_marg_stage_clean,aes(tumor_stage_cat,..count..))+geom_bar(aes(fill=margin_status)) +labs(title = "Distribution of Margin Status Across Tumor Stage, BRCA") + theme_classic()
+```
+
+```{r}
+# positive margins only
+brca_pos <- brca_marg_stage[brca_marg_stage$margin_status == "Positive",]
+ggplot(brca_pos, aes(tumor_stage_cat),..count..) +geom_bar(aes(fill="pink"))+labs(title = "Distribution of Tumor Stages in Positive Margins Cases, BRCA") + theme_classic() +guides(fill=FALSE)
+```
+
+```{r}
+chisq.test(table(brca_marg_stage_clean$margin_status,brca_marg_stage_clean$tumor_stage_cat),simulate.p.value = TRUE)
+```
+
+
+```{r}
+# to get hnsc sample list 
+hnsc_annot <- read_csv("/Users/eli/Downloads/nationwidechildrens.org_clinical_patient_hnsc.csv") %>%
+  clean_names()
+# get list of samples in annotation file and remove them from analysis
+hnsc_clinical <- read_tsv("/Users/eli/Downloads/hnsc_annotations.txt")
+hnsc_annot <- subset(hnsc_annot, !(tolower(bcr_patient_uuid) %in% c(hnsc_clinical$entity_id)))
+hnsc_samples <- hnsc_annot[-c(1,2), c("bcr_patient_barcode", "ajcc_tumor_pathologic_pt","ajcc_nodes_pathologic_pn")]
+hnsc_samples <- hnsc_samples %>% mutate(bcr_patient_barcode = tolower(bcr_patient_barcode))
+hnsc_samples$bcr_patient_barcode <- gsub("-", "_", hnsc_samples$bcr_patient_barcode)
+# select samples with positive/negative margin status and primary tumor only [01A]
+hnsc_samples_filtered <- hnsc_samples %>% mutate(primary_tumor_sample = paste(bcr_patient_barcode, "01a", sep = "_"))
+```
+
+```{r}
+hnsc_marg_stage <- hnsc_annot[,c("margin_status","ajcc_tumor_pathologic_pt")] # extract just margin and stage cols
+hnsc_marg_stage <- hnsc_marg_stage[-c(1,2),] # remove first two rows, which are colnames and not values
+hnsc_marg_stage$tumor_stage_cat <- ifelse(hnsc_marg_stage$ajcc_tumor_pathologic_pt %in% c("T4","T4a","T4b"), "T4", hnsc_marg_stage$ajcc_tumor_pathologic_pt)
+hnsc_marg_stage <- hnsc_marg_stage[hnsc_marg_stage$tumor_stage_cat != "[Not Available]",]
+
+hnsc_marg_stage_clean <- hnsc_marg_stage[hnsc_marg_stage$margin_status %in% c("Positive","Negative"),]
+ggplot(hnsc_marg_stage_clean,aes(tumor_stage_cat,..count..))+geom_bar(aes(fill=margin_status)) +labs(title = "Distribution of Margin Status Across Tumor Stage, HNSC") + theme_classic()
+```
+
+```{r}
+# positive margins only
+hnsc_pos <- hnsc_marg_stage[hnsc_marg_stage$margin_status == "Positive",]
+ggplot(hnsc_pos, aes(tumor_stage_cat),..count..) +geom_bar(aes(fill="pink"))+labs(title = "Distribution of Tumor Stages in Positive Margins Cases, HNSC") + theme_classic() +guides(fill=FALSE)
+```
+
+```{r}
+chisq.test(table(hnsc_marg_stage_clean$margin_status,hnsc_marg_stage_clean$tumor_stage_cat),simulate.p.value = TRUE)
+```
+
+```{r}
+brca_marg_lymph <- brca_annot[,c("margin_status","ajcc_nodes_pathologic_pn")] 
+brca_marg_lymph <- brca_marg_lymph[-c(1,2),] # remove first two rows, which are colnames and not values
+brca_marg_lymph$lymph_cat <- ifelse(brca_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N0","N0 (i-)","N0 (i+)","N0 (mol+)"), "N0",ifelse(brca_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N1","N1a","N1B","N1C","N1mi"),"N1",ifelse(brca_marg_lymph$ajcc_nodes_pathologic_pn %in%c("N2","N2a"),"N2",ifelse(brca_marg_lymph$ajcc_nodes_pathologic_pn %in%c("N3","N3a","N3b","N3c"),"N3","NX"))))
+
+brca_marg_lymph_clean <- brca_marg_lymph[brca_marg_lymph$margin_status %in% c("Positive","Negative"),]
+ggplot(brca_marg_lymph_clean,aes(lymph_cat,..count..))+geom_bar(aes(fill=margin_status)) +labs(title = "Distribution of Margin Status Across Lymph Stage, BRCA") + theme_classic()
+```
+
+```{r}
+# positive margins only
+brca_pos <- brca_marg_lymph[brca_marg_lymph$margin_status == "Positive",]
+ggplot(brca_pos, aes(lymph_cat),..count..) +geom_bar(aes(fill="pink"))+labs(title = "Distribution of Lymph Stages in Positive Margins Cases, BRCA") + theme_classic() +guides(fill=FALSE)
+``` 
+
+```{r}
+chisq.test(table(brca_marg_lymph_clean$margin_status,brca_marg_lymph_clean$lymph_cat), simulate.p.value = TRUE)
+```
+
+```{r}
+hnsc_marg_lymph <- hnsc_annot[,c("margin_status","ajcc_nodes_pathologic_pn")] 
+hnsc_marg_lymph <- hnsc_marg_lymph[-c(1,2),] # remove first two rows, which are colnames and not values
+hnsc_marg_lymph$lymph_cat <- ifelse(hnsc_marg_lymph$ajcc_nodes_pathologic_pn %in% c("N2","N2a","N2b","N2c"), "N2",hnsc_marg_lymph$ajcc_nodes_pathologic_pn) 
+hnsc_marg_lymph <- hnsc_marg_lymph[hnsc_marg_lymph$lymph_cat != "[Not Available]",]
+
+hnsc_marg_lymph_clean <- hnsc_marg_lymph[hnsc_marg_lymph$margin_status %in% c("Positive","Negative"),]
+ggplot(hnsc_marg_lymph_clean,aes(lymph_cat,..count..))+geom_bar(aes(fill=margin_status)) +labs(title = "Distribution of Margin Status Across Lymph Stage, HNSC") + theme_classic()
+```
+
+```{r}
+# positive margins only
+hnsc_pos <- hnsc_marg_lymph[hnsc_marg_lymph$margin_status == "Positive",]
+ggplot(hnsc_pos, aes(lymph_cat),..count..) +geom_bar(aes(fill="pink"))+labs(title = "Distribution of Lymph Stages in Positive Margins Cases, HNSC") + theme_classic() +guides(fill=FALSE)
+``` 
+
+```{r}
+chisq.test(table(hnsc_marg_lymph_clean$margin_status,hnsc_marg_lymph_clean$lymph_cat), simulate.p.value = TRUE)
+```
